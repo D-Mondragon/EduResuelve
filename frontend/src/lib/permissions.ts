@@ -23,6 +23,11 @@ export function canViewAudit(role: UserRole | undefined): boolean {
   return role === 'Administrador'
 }
 
+/** Ajustes del colegio (nombre, escudo y datos de las actas): Dirección. */
+export function canEditSettings(role: UserRole | undefined): boolean {
+  return role === 'Administrador'
+}
+
 export function can(incident: Pick<IncidentSummary, 'allowedActions'>, action: IncidentAction): boolean {
   return incident.allowedActions.includes(action)
 }

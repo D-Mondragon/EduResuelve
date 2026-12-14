@@ -12,6 +12,16 @@ import type {
   SurveyResponse,
   TransitionAction,
 } from '../types/incident'
+import type {
+  Institution,
+  InstitutionFormData,
+  InstitutionSettings,
+  License,
+  LicenseFormData,
+  LicenseStatus,
+  NewInstitutionData,
+  PlatformInstitution,
+} from '../types/institution'
 import type { ManagedUser, User, UserFormData, UserRef, UserStatus } from '../types/user'
 import { currentDevice, pageLoadMs, PerfBuffer, type PerfSample } from './perf'
 
@@ -161,8 +171,13 @@ function authed<T>(fn: string, args: Record<string, unknown> = {}) {
 
 export const api = {
   // Autenticación
-  login: (dni: string, password: string) =>
-    rpc<{ token?: string; user?: User; error?: string }>('login', { p_dni: dni, p_password: password }),
+  /** institution: código (prefijo) del colegio; solo hace falta si el DNI está en más de un colegio. */
+  login: (dni: string, password: string, institution?: string) =>
+    rpc<LoginResult>('login', {
+      p_dni: dni,
+      p_password: password,
+      ...(institution ? { p_institution: institution } : {}),
+    }),
   logout: () => authed<null>('logout'),
   me: () => authed<User>('me'),
   changePassword: (current: string, next: string) =>
@@ -245,4 +260,26 @@ export const api = {
   listNotifications: () => authed<NotificationList>('list_notifications'),
   markNotificationsRead: (ids?: number[]) =>
     authed<null>('mark_notifications_read', { p_ids: ids ?? null }),
+
+  // Ajustes del colegio (Administrador)
+  getInstitution: () => authed<InstitutionSettings>('get_institution'),
+  updateInstitution: (data: InstitutionFormData) => authed<Institution>('update_institution', { p_data: data }),
+
+  // Plataforma (equipo de EduResuelve)
+  platformInstitutions: () => authed<PlatformInstitution[]>('platform_list_institutions'),
+  platformCreateInstitution: (data: NewInstitutionData) =>
+    authed<Institution & { license: LicenseStatus; admin: User }>('platform_create_institution', { p_data: data }),
+  platformAddLicense: (institutionId: string, data: LicenseFormData) =>
+    authed<License & { status: LicenseStatus }>('platform_add_license', { p_institution: institutionId, p_data: data }),
+  platformLicenses: (institutionId: string) => authed<License[]>('platform_list_licenses', { p_institution: institutionId }),
+  platformSetStatus: (institutionId: string, status: 'Activa' | 'Suspendida', reason: string) =>
+    authed<PlatformInstitution>('platform_set_status', { p_institution: institutionId, p_status: status, p_reason: reason }),
+}
+
+export interface LoginResult {
+  token?: string
+  user?: User
+  error?: string
+  /** El DNI está registrado en más de un colegio: hay que indicar el código del colegio. */
+  needsInstitution?: boolean
 }

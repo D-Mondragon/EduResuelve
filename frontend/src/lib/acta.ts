@@ -1,9 +1,15 @@
-import type { ActaContent, ActaPerson } from '../types/acta'
+import type { ActaContent, ActaInstitution, ActaPerson } from '../types/acta'
 
-/** Nombre de la institución que aparece en el encabezado del acta (configurable por variable de entorno). */
-export function institutionName(): string {
-  const value = (import.meta.env.VITE_INSTITUTION_NAME as string | undefined)?.trim()
-  return value || 'Institución Educativa'
+/** Línea de datos oficiales bajo el nombre del colegio: código modular, UGEL y región. */
+export function institutionDetails(institution: ActaInstitution | undefined): string {
+  if (!institution) return ''
+  return [
+    institution.codigoModular ? `Código modular ${institution.codigoModular}` : '',
+    institution.ugel,
+    institution.region,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 }
 
 /** Enlace público para verificar un acta impresa. */

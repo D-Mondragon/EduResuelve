@@ -26,6 +26,19 @@ if (process.argv.includes('--demo')) {
   console.log('Datos de demostración ampliados cargados (40 incidencias simuladas, 12 de convivencia).')
 }
 
+// Cuenta de la plataforma (administra colegios y licencias). SOLO en el emulador local:
+// no está en 03_seed.sql para que nunca llegue a producción con una contraseña conocida.
+const LOCAL_PLATFORM_DNI = '70000099'
+const platform = await db.query('select 1 from app.users where dni = $1 and institution_id is null', [LOCAL_PLATFORM_DNI])
+if (platform.rows.length === 0) {
+  await db.query(
+    `select app.create_platform_user($1, 'Equipo', 'EduResuelve', 'plataforma@example.com', 'EduResuelve2026')`,
+    [LOCAL_PLATFORM_DNI],
+  )
+  await db.query('update app.users set must_change_password = false where dni = $1 and institution_id is null', [LOCAL_PLATFORM_DNI])
+}
+console.log(`Cuenta de plataforma local: DNI ${LOCAL_PLATFORM_DNI} · contraseña EduResuelve2026`)
+
 function statusFor(code) {
   if (typeof code === 'string' && /^PT\d{3}$/.test(code)) return Number(code.slice(2))
   if (code === 'P0001' || /^2[23]/.test(code ?? '')) return 400

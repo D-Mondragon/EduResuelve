@@ -41,10 +41,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, handleUnauthorized)
   }, [])
 
-  const login = useCallback(async (dni: string, password: string) => {
+  const login = useCallback(async (dni: string, password: string, institution?: string) => {
     try {
-      const result = await api.login(dni, password)
-      if (!result.token || !result.user) return result.error ?? 'No se pudo iniciar sesión.'
+      const result = await api.login(dni, password, institution)
+      if (!result.token || !result.user) {
+        return { error: result.error ?? 'No se pudo iniciar sesión.', needsInstitution: result.needsInstitution }
+      }
       setToken(result.token)
       writeLastActivity(Date.now()) // la cuenta de inactividad empieza de nuevo
       setSessionMessage('')
@@ -52,7 +54,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(result.user)
       return null
     } catch (error) {
-      return error instanceof ApiError ? error.message : 'No se pudo iniciar sesión.'
+      return { error: error instanceof ApiError ? error.message : 'No se pudo iniciar sesión.' }
     }
   }, [])
 

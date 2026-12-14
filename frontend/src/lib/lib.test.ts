@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { categoryHelp, incidentCategories, type IncidentAction, type IncidentSummary } from '../types/incident'
-import { followUpEvent, formatDuration, institutionName, personLabel, verifyUrl } from './acta'
+import { followUpEvent, formatDuration, institutionDetails, personLabel, verifyUrl } from './acta'
 import { isChunkLoadError } from './chunkError'
 import { IDLE_LOGOUT_MS, IDLE_WARNING_MS, idlePhase, secondsLeft } from './idle'
 import { toCsv } from './csv'
@@ -157,7 +157,10 @@ describe('Acta de resolución (RN-011)', () => {
     expect(personLabel({ fullName: 'Ana Pérez', role: 'Docente' })).toBe('Ana Pérez (Docente)')
     expect(personLabel({ role: 'Estudiante' })).toBe('Estudiante')
     expect(verifyUrl('1A2B-3C4D-5E6F-7A8B', 'https://app.test')).toBe('https://app.test/verificar?codigo=1A2B-3C4D-5E6F-7A8B')
-    expect(institutionName()).toBeTruthy()
+    expect(institutionDetails(undefined)).toBe('')
+    expect(institutionDetails({
+      name: 'I.E. San Juan', codigoModular: '1234567', ugel: 'UGEL 05', region: '', address: '', directorName: '', logo: null,
+    })).toBe('Código modular 1234567 · UGEL 05')
   })
 })
 

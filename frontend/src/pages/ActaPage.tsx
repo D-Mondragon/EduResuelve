@@ -6,7 +6,7 @@ import { Alert, ErrorState, LoadingState } from '../components/ui/Feedback'
 import { Field as FormField, Select } from '../components/ui/Field'
 import { useAsync } from '../hooks/useAsync'
 import { useQueryParams } from '../hooks/useQueryParams'
-import { formatDuration, institutionName, personLabel, verifyUrl } from '../lib/acta'
+import { formatDuration, institutionDetails, personLabel, verifyUrl } from '../lib/acta'
 import {
   actaCopyLabels,
   actaFileName,
@@ -118,9 +118,15 @@ function ActaDocument({
       {/* Encabezado */}
       <header className="flex flex-col gap-4 border-b border-slate-300 pb-5 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex items-center gap-3">
-          {/* Documento oficial: sin la mascota del sistema */}
+          {/* Documento oficial: escudo del colegio, nunca la mascota del sistema */}
+          {c.institution?.logo && (
+            <img alt="" className="size-14 shrink-0 object-contain" src={c.institution.logo} />
+          )}
           <div>
-            <p className="text-base font-bold leading-tight text-slate-900">{institutionName()}</p>
+            <p className="text-base font-bold leading-tight text-slate-900">{c.institution?.name ?? acta.institutionName}</p>
+            {institutionDetails(c.institution) && (
+              <p className="text-xs text-slate-700">{institutionDetails(c.institution)}</p>
+            )}
             <p className="text-xs text-slate-600">Sistema de gestión de incidencias EduResuelve</p>
           </div>
         </div>

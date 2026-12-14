@@ -26,6 +26,10 @@ export async function createDatabase({ dataDir, seed = true } = {}) {
     await db.exec(readSql('01_schema.sql'))
     await db.exec(readSql('02_functions.sql'))
     if (seed) await db.exec(readSql('03_seed.sql'))
+  } else if (dataDir) {
+    // Base local existente: se actualiza como en producción (01 y 02 se pueden volver a ejecutar)
+    await db.exec(readSql('01_schema.sql'))
+    await db.exec(readSql('02_functions.sql'))
   }
   return db
 }

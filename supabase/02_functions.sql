@@ -94,6 +94,7 @@ begin
   for r in
     select id from app.users
     where status = 'Activo' and role in ('Orientador', 'Administrador')
+      and institution_id = (select institution_id from app.incidents where code = p_incident)
   loop
     perform app.notify(r.id, p_incident, p_title, p_body, p_except);
   end loop;
@@ -141,6 +142,12 @@ begin
     raise exception 'Tu cuenta está inactiva. Contacta al administrador.' using errcode = 'PT401';
   end if;
 
+  -- Colegio suspendido por la plataforma: sin acceso (los datos se conservan)
+  if exists (select 1 from app.institutions where id = v_user.institution_id and status = 'Suspendida') then
+    delete from app.sessions where user_id = v_user.id;
+    raise exception 'El acceso de tu colegio está suspendido. Comunícate con EduResuelve.' using errcode = 'PT401';
+  end if;
+
   if p_touch then
     update app.sessions set last_seen_at = now() where token_hash = v_session.token_hash;
   end if;
@@ -156,6 +163,7 @@ $$;
 create or replace function app.can_view(u app.users, i app.incidents) returns boolean
 language sql immutable set search_path = app, extensions, pg_temp as $$
   select case
+    when u.institution_id is null or i.institution_id is distinct from u.institution_id then false
     when u.role in ('Orientador', 'Administrador') then true
     when u.role = 'Docente' then i.reported_by = u.id or i.responsible_id = u.id
     else i.reported_by = u.id
@@ -172,6 +180,10 @@ declare
   v_is_responsible boolean := i.responsible_id = u.id;
 begin
   if not app.can_view(u, i) then
+    return v;
+  end if;
+  -- Licencia vencida (tras la gracia): solo consulta, sin acciones de registro
+  if not coalesce((app.license_status(u.institution_id) ->> 'writable')::boolean, false) then
     return v;
   end if;
 
@@ -303,20 +315,250 @@ language sql immutable set search_path = app, extensions, pg_temp as $$
 $$;
 
 -- =====================================================================
+-- Multi-colegio y licencias: utilidades internas
+-- =====================================================================
+
+-- Datos públicos del colegio (cabecera de la app)
+create or replace function app.institution_json(s app.institutions) returns jsonb
+language sql stable set search_path = app, extensions, pg_temp as $$
+  select case when s.id is null then null else jsonb_build_object(
+    'id', s.id, 'prefix', s.prefix, 'name', s.name, 'sector', s.sector) end;
+$$;
+
+-- Datos completos (Ajustes y Plataforma)
+create or replace function app.institution_full_json(s app.institutions) returns jsonb
+language sql stable set search_path = app, extensions, pg_temp as $$
+  select app.institution_json(s) || jsonb_build_object(
+    'codigoModular', s.codigo_modular, 'ruc', s.ruc, 'ugel', s.ugel, 'region', s.region,
+    'address', s.address, 'directorName', s.director_name, 'logo', s.logo,
+    'status', s.status, 'statusReason', s.status_reason, 'createdAt', s.created_at, 'updatedAt', s.updated_at);
+$$;
+
+-- Encabezado del colegio que se copia dentro del acta al emitirla (el acta es inmutable:
+-- si el colegio cambia de nombre o de escudo, las actas anteriores conservan el original).
+create or replace function app.acta_institution_json(p_institution uuid) returns jsonb
+language sql stable set search_path = app, extensions, pg_temp as $$
+  select jsonb_build_object(
+    'name', s.name, 'codigoModular', s.codigo_modular, 'ugel', s.ugel, 'region', s.region,
+    'address', s.address, 'directorName', s.director_name, 'logo', s.logo)
+  from app.institutions s where s.id = p_institution;
+$$;
+
+-- Estado de la licencia del colegio:
+--   Activa · Por vencer (≤ 30 días) · Gracia (15 días tras el vencimiento: todo sigue funcionando)
+--   Solo lectura (vencida tras la gracia, o sin licencia) · Suspendida (no puede iniciar sesión)
+-- Los datos nunca se borran por falta de pago: son registros legales del colegio.
+create or replace function app.license_status(p_institution uuid) returns jsonb
+language plpgsql stable set search_path = app, extensions, pg_temp as $$
+declare
+  v_inst app.institutions;
+  v_lic app.licenses;
+  v_today date := (now() at time zone 'America/Lima')::date;
+  v_grace date;
+  v_state text;
+begin
+  if p_institution is null then
+    return null;
+  end if;
+  select * into v_inst from app.institutions where id = p_institution;
+  select * into v_lic from app.licenses where institution_id = p_institution order by ends_on desc, id desc limit 1;
+  if v_lic.id is not null then
+    v_grace := v_lic.ends_on + 15;
+  end if;
+  v_state := case
+    when v_inst.status = 'Suspendida' then 'Suspendida'
+    when v_lic.id is null then 'Solo lectura'
+    when v_today <= v_lic.ends_on then case when v_lic.ends_on - v_today <= 30 then 'Por vencer' else 'Activa' end
+    when v_today <= v_grace then 'Gracia'
+    else 'Solo lectura'
+  end;
+  return jsonb_build_object(
+    'state', v_state,
+    'writable', v_state not in ('Solo lectura', 'Suspendida'),
+    'plan', v_lic.plan,
+    'maxUsers', v_lic.max_users,
+    'startsOn', v_lic.starts_on,
+    'endsOn', v_lic.ends_on,
+    'graceUntil', v_grace,
+    'daysLeft', case when v_lic.id is null then null else v_lic.ends_on - v_today end);
+end;
+$$;
+
+-- Las acciones que registran o modifican información exigen una licencia vigente (o en gracia).
+-- La cuenta de la plataforma nunca registra información dentro de un colegio.
+create or replace function app.require_writable(u app.users) returns void
+language plpgsql stable set search_path = app, extensions, pg_temp as $$
+declare
+  v jsonb;
+begin
+  if u.institution_id is null then
+    perform app.forbidden('La cuenta de la plataforma no registra información de los colegios.');
+  end if;
+  v := app.license_status(u.institution_id);
+  if not (v ->> 'writable')::boolean then
+    perform app.forbidden(case
+      when v ->> 'endsOn' is null then
+        'Tu colegio no tiene una licencia vigente. Puedes consultar la información, pero no registrar cambios. Comunícate con EduResuelve.'
+      else format('La licencia de tu colegio venció el %s. Puedes consultar la información y descargar las actas, pero no registrar cambios. Comunícate con EduResuelve para renovarla.',
+                  to_char((v ->> 'endsOn')::date, 'DD/MM/YYYY'))
+    end);
+  end if;
+end;
+$$;
+
+-- Límite de usuarios activos del plan (null = sin límite)
+create or replace function app.check_user_limit(p_institution uuid) returns void
+language plpgsql stable set search_path = app, extensions, pg_temp as $$
+declare
+  v_max integer := (app.license_status(p_institution) ->> 'maxUsers')::integer;
+begin
+  if v_max is not null
+     and (select count(*) from app.users where institution_id = p_institution and status = 'Activo') >= v_max then
+    perform app.fail(format(
+      'Tu plan permite hasta %s usuarios activos. Desactiva cuentas que ya no se usan o comunícate con EduResuelve para ampliar el plan.',
+      v_max));
+  end if;
+end;
+$$;
+
+-- Usuario de la sesión con su colegio y el estado de la licencia (login, me, cambio de contraseña)
+create or replace function app.session_json(u app.users) returns jsonb
+language sql stable set search_path = app, extensions, pg_temp as $$
+  select app.user_json(u) || jsonb_build_object(
+    'institution', (select app.institution_json(s) from app.institutions s where s.id = u.institution_id),
+    'license', app.license_status(u.institution_id));
+$$;
+
+create or replace function app.validate_institution_data(p_data jsonb, p_platform boolean) returns void
+language plpgsql set search_path = app, extensions, pg_temp as $$
+declare
+  v_logo text := app.text_field(p_data, 'logo');
+begin
+  if length(app.text_field(p_data, 'name')) not between 3 and 160 then
+    perform app.fail('Ingresa el nombre del colegio (entre 3 y 160 caracteres).');
+  end if;
+  if p_platform and app.text_field(p_data, 'sector') not in ('Pública', 'Privada') then
+    perform app.fail('Indica si el colegio es público o privado.');
+  end if;
+  if app.text_field(p_data, 'codigoModular') !~ '^([0-9]{7})?$' then
+    perform app.fail('El código modular tiene 7 dígitos.');
+  end if;
+  if app.text_field(p_data, 'ruc') !~ '^([0-9]{11})?$' then
+    perform app.fail('El RUC tiene 11 dígitos.');
+  end if;
+  if length(app.text_field(p_data, 'ugel')) > 120 or length(app.text_field(p_data, 'region')) > 60
+     or length(app.text_field(p_data, 'address')) > 200 or length(app.text_field(p_data, 'directorName')) > 120 then
+    perform app.fail('Uno de los datos del colegio es demasiado largo.');
+  end if;
+  if v_logo <> '' and (v_logo !~ '^data:image/(png|jpeg);base64,' or length(v_logo) > 150000) then
+    perform app.fail('El escudo debe ser una imagen PNG o JPG de hasta 100 KB.');
+  end if;
+end;
+$$;
+
+create or replace function app.validate_license_data(p_data jsonb) returns void
+language plpgsql set search_path = app, extensions, pg_temp as $$
+declare
+  v_start date := app.parse_date(p_data ->> 'startsOn');
+  v_end date := app.parse_date(p_data ->> 'endsOn');
+begin
+  if app.text_field(p_data, 'plan') not in ('Piloto', 'Básico', 'Institucional', 'Red') then
+    perform app.fail('Selecciona un plan válido.');
+  end if;
+  if v_start is null or v_end is null or v_end < v_start then
+    perform app.fail('Indica las fechas de inicio y fin de la licencia (el fin no puede ser anterior al inicio).');
+  end if;
+  if app.text_field(p_data, 'maxUsers') !~ '^([1-9][0-9]{0,5})?$' then
+    perform app.fail('El límite de usuarios debe ser un número positivo (o vacío para no tener límite).');
+  end if;
+  if app.text_field(p_data, 'amount') !~ '^([0-9]{1,8}(\.[0-9]{1,2})?)?$' then
+    perform app.fail('El monto debe ser un número con hasta 2 decimales.');
+  end if;
+  if length(app.text_field(p_data, 'paymentRef')) > 120 or length(app.text_field(p_data, 'notes')) > 500 then
+    perform app.fail('La referencia de pago o las notas son demasiado largas.');
+  end if;
+end;
+$$;
+
+create or replace function app.insert_license(p_institution uuid, p_data jsonb, p_user uuid) returns app.licenses
+language plpgsql set search_path = app, extensions, pg_temp as $$
+declare
+  v app.licenses;
+begin
+  perform app.validate_license_data(p_data);
+  insert into app.licenses (institution_id, plan, max_users, starts_on, ends_on, amount, payment_ref, notes, created_by)
+  values (p_institution, app.text_field(p_data, 'plan'),
+          nullif(app.text_field(p_data, 'maxUsers'), '')::integer,
+          (p_data ->> 'startsOn')::date, (p_data ->> 'endsOn')::date,
+          coalesce(nullif(app.text_field(p_data, 'amount'), '')::numeric, 0),
+          app.text_field(p_data, 'paymentRef'), app.text_field(p_data, 'notes'), p_user)
+  returning * into v;
+  return v;
+end;
+$$;
+
+create or replace function app.license_json(l app.licenses) returns jsonb
+language sql stable set search_path = app, extensions, pg_temp as $$
+  select jsonb_build_object(
+    'id', l.id, 'plan', l.plan, 'maxUsers', l.max_users, 'startsOn', l.starts_on, 'endsOn', l.ends_on,
+    'amount', l.amount, 'paymentRef', l.payment_ref, 'notes', l.notes, 'createdAt', l.created_at);
+$$;
+
+create or replace function app.require_platform(u app.users) returns void
+language plpgsql set search_path = app, extensions, pg_temp as $$
+begin
+  if u.role <> 'Plataforma' then
+    perform app.forbidden('Solo el equipo de EduResuelve puede administrar los colegios y sus licencias.');
+  end if;
+end;
+$$;
+
+-- Crea una cuenta de la plataforma (dueño del servicio). Solo desde el SQL Editor; no es una RPC.
+create or replace function app.create_platform_user(
+  p_dni text, p_nombres text, p_apellidos text, p_email text, p_password text
+) returns uuid
+language plpgsql set search_path = app, extensions, pg_temp as $$
+declare
+  v_id uuid;
+begin
+  perform app.validate_password(p_password);
+  insert into app.users (dni, nombres, apellidos, email, role, password_hash, must_change_password, institution_id)
+  values (p_dni, p_nombres, p_apellidos, lower(p_email), 'Plataforma',
+          extensions.crypt(p_password, extensions.gen_salt('bf')), true, null)
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+
+-- =====================================================================
 -- RPC: Autenticación
 -- =====================================================================
-create or replace function public.login(p_dni text, p_password text) returns jsonb
+-- El código del colegio (prefijo) solo es necesario si el DNI está registrado en más de un colegio.
+drop function if exists public.login(text, text);
+create or replace function public.login(p_dni text, p_password text, p_institution text default null) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 declare
   v_user app.users;
   v_token text;
   v_dni text := trim(coalesce(p_dni, ''));
+  v_inst text := upper(trim(coalesce(p_institution, '')));
 begin
   if v_dni !~ '^[0-9]{8}$' or coalesce(p_password, '') = '' then
     perform app.fail('Ingresa un DNI de 8 dígitos y tu contraseña.');
   end if;
+  if v_inst <> '' and v_inst !~ '^[A-Z]{2,6}$' then
+    perform app.fail('El código del colegio tiene de 2 a 6 letras.');
+  end if;
 
-  select * into v_user from app.users where dni = v_dni for update;
+  if v_inst = '' and (select count(*) from app.users where dni = v_dni) > 1 then
+    return jsonb_build_object('error', 'Tu DNI está registrado en más de un colegio. Ingresa el código de tu colegio.',
+                              'needsInstitution', true);
+  end if;
+
+  select u.* into v_user from app.users u
+  where u.dni = v_dni
+    and (v_inst = '' or u.institution_id = (select s.id from app.institutions s where s.prefix = v_inst))
+  for update;
 
   if not found then
     insert into app.audit_logs (user_label, dni, action, module, entity_id, description)
@@ -354,6 +596,12 @@ begin
     return jsonb_build_object('error', 'Tu cuenta está inactiva. Contacta al administrador.');
   end if;
 
+  if exists (select 1 from app.institutions where id = v_user.institution_id and status = 'Suspendida') then
+    perform app.log(v_user, 'Intento fallido de inicio de sesión', 'Autenticación', v_user.code,
+                    'Colegio suspendido.');
+    return jsonb_build_object('error', 'El acceso de tu colegio está suspendido. Comunícate con EduResuelve.');
+  end if;
+
   v_token := encode(extensions.gen_random_bytes(32), 'hex');
   insert into app.sessions (token_hash, user_id, expires_at)
   values (app.hash_token(v_token), v_user.id, now() + interval '7 days');
@@ -367,7 +615,7 @@ begin
   where expires_at < now() or last_seen_at < now() - make_interval(mins => app.session_idle_minutes());
 
   perform app.log(v_user, 'Inicio de sesión', 'Autenticación', v_user.code, 'Inicio de sesión exitoso.');
-  return jsonb_build_object('token', v_token, 'user', app.user_json(v_user));
+  return jsonb_build_object('token', v_token, 'user', app.session_json(v_user));
 end;
 $$;
 
@@ -388,7 +636,7 @@ $$;
 create or replace function public.me(p_token text) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 begin
-  return app.user_json(app.session_user(p_token));
+  return app.session_json(app.session_user(p_token));
 end;
 $$;
 
@@ -414,7 +662,7 @@ begin
   -- Cierra las demás sesiones del usuario
   delete from app.sessions where user_id = v_user.id and token_hash <> app.hash_token(p_token);
   perform app.log(v_user, 'Cambio de contraseña', 'Autenticación', v_user.code, 'El usuario cambió su contraseña.');
-  return app.user_json(v_user);
+  return app.session_json(v_user);
 end;
 $$;
 
@@ -431,7 +679,7 @@ begin
                      || case when app.is_staff(v_user) then app.case_flags_json(i) else '{}'::jsonb end
                      order by i.updated_at desc)
     from app.incidents i
-    where app.can_view(v_user, i)
+    where i.institution_id = v_user.institution_id and app.can_view(v_user, i)
   ), '[]'::jsonb);
 end;
 $$;
@@ -555,19 +803,21 @@ declare
   v_number integer;
   v_code text;
 begin
+  perform app.require_writable(v_user);
   perform app.validate_incident_data(p_data);
 
-  insert into app.incident_counters (year, last) values (v_year, 1)
-  on conflict (year) do update set last = app.incident_counters.last + 1
+  insert into app.incident_counters (institution_id, year, last) values (v_user.institution_id, v_year, 1)
+  on conflict (institution_id, year) do update set last = app.incident_counters.last + 1
   returning last into v_number;
-  v_code := format('ER-%s-%s', v_year, lpad(v_number::text, 4, '0'));
+  v_code := format('%s-%s-%s', (select prefix from app.institutions where id = v_user.institution_id),
+                   v_year, lpad(v_number::text, 4, '0'));
 
   insert into app.incidents (code, title, description, category, priority, status, incident_date,
-                             location, involved_people, reported_by)
+                             location, involved_people, reported_by, institution_id)
   values (v_code, app.text_field(p_data, 'title'), app.text_field(p_data, 'description'),
           app.text_field(p_data, 'category'), app.text_field(p_data, 'priority'), 'Nuevo',
           (p_data ->> 'incidentDate')::date, app.text_field(p_data, 'location'),
-          app.text_field(p_data, 'involvedPeople'), v_user.id);
+          app.text_field(p_data, 'involvedPeople'), v_user.id, v_user.institution_id);
 
   perform app.add_follow_up(v_code, 'Registro', null, 'Nuevo', 'Incidencia registrada.', null, null, v_user.id);
   perform app.log(v_user, 'Registro de incidencia', 'Incidencias', v_code,
@@ -589,6 +839,7 @@ declare
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
   v_changes text[] := '{}';
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'edit',
     'Solo quien registró la incidencia o un gestor puede editarla, y únicamente en estado Nuevo o En revisión.');
   perform app.validate_incident_data(p_data);
@@ -639,6 +890,7 @@ declare
   v_resp app.users;
   v_audit_action text := 'Cambio de estado';
 begin
+  perform app.require_writable(v_user);
   v_next := case p_action
     when 'review' then 'En revisión'
     when 'assign' then 'Asignado'
@@ -668,7 +920,7 @@ begin
   end if;
 
   if p_action = 'assign' then
-    select * into v_resp from app.users where id = p_responsible;
+    select * into v_resp from app.users where id = p_responsible and institution_id = v_inc.institution_id;
     if not found or v_resp.status <> 'Activo' or v_resp.role not in ('Docente', 'Orientador', 'Administrador') then
       perform app.fail('Selecciona un responsable válido: usuario activo con rol Docente, Orientador o Administrador.');
     end if;
@@ -716,12 +968,13 @@ declare
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
   v_resp app.users;
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'reassign',
     'Solo un Orientador o Administrador puede reasignar incidencias pendientes de reasignación.');
   if trim(coalesce(p_reason, '')) = '' then
     perform app.fail('Debe indicar el motivo de la reasignación.');
   end if;
-  select * into v_resp from app.users where id = p_responsible;
+  select * into v_resp from app.users where id = p_responsible and institution_id = v_inc.institution_id;
   if not found or v_resp.status <> 'Activo' or v_resp.role not in ('Docente', 'Orientador', 'Administrador') then
     perform app.fail('Selecciona un responsable válido: usuario activo con rol Docente, Orientador o Administrador.');
   end if;
@@ -746,6 +999,7 @@ declare
   v_user app.users := app.session_user(p_token);
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'observe',
     'No se pueden agregar observaciones a incidencias cerradas o descartadas.');
   if trim(coalesce(p_observation, '')) = '' then
@@ -775,6 +1029,7 @@ declare
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
   v_date date;
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'resolve',
     'Solo el responsable asignado o un Administrador puede resolver la incidencia, y debe estar En atención.');
   if app.text_field(p_data, 'summary') = '' then
@@ -827,6 +1082,7 @@ declare
   v_user app.users := app.session_user(p_token);
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'close',
     'Solo un Orientador o Administrador puede cerrar incidencias, y deben estar en estado Resuelto.');
   if not exists (select 1 from app.resolutions where incident_code = v_inc.code and not superseded) then
@@ -867,6 +1123,7 @@ begin
                      order by u.role, u.apellidos)
     from app.users u
     where u.status = 'Activo' and u.role in ('Docente', 'Orientador', 'Administrador')
+      and u.institution_id = v_user.institution_id
   ), '[]'::jsonb);
 end;
 $$;
@@ -882,6 +1139,7 @@ declare
   v_id bigint;
   v_mime text := app.text_field(p_meta, 'mimeType');
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'evidence',
     'No se pueden agregar evidencias a incidencias cerradas o descartadas.');
   if (select count(*) from app.evidences where incident_code = v_inc.code and status = 'Activa') >= 10 then
@@ -916,6 +1174,7 @@ declare
   v_ev app.evidences;
   v_bytes bytea;
 begin
+  perform app.require_writable(v_user);
   select * into v_ev from app.evidences where id = p_id;
   if not found or v_ev.uploaded_by <> v_user.id or v_ev.status <> 'Pendiente' then
     perform app.not_found('La carga de evidencia no existe o ya finalizó.');
@@ -943,6 +1202,7 @@ declare
   v_head bytea;
   v_ok boolean;
 begin
+  perform app.require_writable(v_user);
   select * into v_ev from app.evidences where id = p_id for update;
   if not found or v_ev.uploaded_by <> v_user.id or v_ev.status <> 'Pendiente' then
     perform app.not_found('La carga de evidencia no existe o ya finalizó.');
@@ -1016,6 +1276,7 @@ declare
   v_ev app.evidences;
   v_inc app.incidents;
 begin
+  perform app.require_writable(v_user);
   select * into v_ev from app.evidences where id = p_id and status = 'Activa' for update;
   if not found then
     perform app.not_found('Evidencia no encontrada o ya anulada.');
@@ -1086,6 +1347,7 @@ begin
       'isLocked', coalesce(u.locked_until > now(), false))
       order by u.created_at)
     from app.users u
+    where u.institution_id = v_user.institution_id
   ), '[]'::jsonb);
 end;
 $$;
@@ -1096,17 +1358,20 @@ declare
   v_admin app.users := app.session_user(p_token);
   v_new app.users;
 begin
+  perform app.require_writable(v_admin);
   perform app.require_admin(v_admin);
   perform app.validate_user_data(p_data);
   perform app.validate_password(p_data ->> 'password');
-  if exists (select 1 from app.users where dni = app.text_field(p_data, 'dni')) then
+  if exists (select 1 from app.users where dni = app.text_field(p_data, 'dni')
+             and institution_id = v_admin.institution_id) then
     perform app.fail('Ya existe un usuario con ese DNI.');
   end if;
+  perform app.check_user_limit(v_admin.institution_id);
 
-  insert into app.users (dni, nombres, apellidos, email, role, password_hash, must_change_password)
+  insert into app.users (dni, nombres, apellidos, email, role, password_hash, must_change_password, institution_id)
   values (app.text_field(p_data, 'dni'), app.text_field(p_data, 'nombres'), app.text_field(p_data, 'apellidos'),
           lower(app.text_field(p_data, 'email')), app.text_field(p_data, 'role'),
-          extensions.crypt(p_data ->> 'password', extensions.gen_salt('bf')), true)
+          extensions.crypt(p_data ->> 'password', extensions.gen_salt('bf')), true, v_admin.institution_id)
   returning * into v_new;
 
   perform app.log(v_admin, 'Creación de usuario', 'Usuarios', v_new.code,
@@ -1122,13 +1387,15 @@ declare
   v_old app.users;
   v_new app.users;
 begin
+  perform app.require_writable(v_admin);
   perform app.require_admin(v_admin);
-  select * into v_old from app.users where id = p_id for update;
+  select * into v_old from app.users where id = p_id and institution_id = v_admin.institution_id for update;
   if not found then
     perform app.not_found('Usuario no encontrado.');
   end if;
   perform app.validate_user_data(p_data);
-  if exists (select 1 from app.users where dni = app.text_field(p_data, 'dni') and id <> p_id) then
+  if exists (select 1 from app.users where dni = app.text_field(p_data, 'dni') and id <> p_id
+             and institution_id = v_admin.institution_id) then
     perform app.fail('Ya existe un usuario con ese DNI.');
   end if;
   if v_old.id = v_admin.id and app.text_field(p_data, 'role') <> v_old.role then
@@ -1136,7 +1403,8 @@ begin
   end if;
   if v_old.role = 'Administrador' and app.text_field(p_data, 'role') <> 'Administrador'
      and v_old.status = 'Activo'
-     and (select count(*) from app.users where role = 'Administrador' and status = 'Activo') <= 1 then
+     and (select count(*) from app.users where role = 'Administrador' and status = 'Activo'
+          and institution_id = v_admin.institution_id) <= 1 then
     perform app.fail('Debe existir al menos un Administrador activo.');
   end if;
 
@@ -1174,11 +1442,12 @@ declare
   v_pending integer := 0;
   r record;
 begin
+  perform app.require_writable(v_admin);
   perform app.require_admin(v_admin);
   if p_status not in ('Activo', 'Inactivo') then
     perform app.fail('Estado no válido.');
   end if;
-  select * into v_user from app.users where id = p_id for update;
+  select * into v_user from app.users where id = p_id and institution_id = v_admin.institution_id for update;
   if not found then
     perform app.not_found('Usuario no encontrado.');
   end if;
@@ -1188,8 +1457,12 @@ begin
   if p_status = 'Inactivo' and v_user.id = v_admin.id then
     perform app.fail('No puedes desactivar tu propia cuenta.');
   end if;
+  if p_status = 'Activo' then
+    perform app.check_user_limit(v_admin.institution_id);
+  end if;
   if p_status = 'Inactivo' and v_user.role = 'Administrador'
-     and (select count(*) from app.users where role = 'Administrador' and status = 'Activo') <= 1 then
+     and (select count(*) from app.users where role = 'Administrador' and status = 'Activo'
+          and institution_id = v_admin.institution_id) <= 1 then
     perform app.fail('Debe existir al menos un Administrador activo.');
   end if;
 
@@ -1224,12 +1497,13 @@ declare
   v_admin app.users := app.session_user(p_token);
   v_user app.users;
 begin
+  perform app.require_writable(v_admin);
   perform app.require_admin(v_admin);
   perform app.validate_password(p_new_password);
   update app.users
   set password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf')),
       must_change_password = true, failed_attempts = 0, locked_until = null, updated_at = now()
-  where id = p_id returning * into v_user;
+  where id = p_id and institution_id = v_admin.institution_id returning * into v_user;
   if v_user.id is null then
     perform app.not_found('Usuario no encontrado.');
   end if;
@@ -1256,7 +1530,8 @@ begin
       'id', a.id, 'timestamp', a.created_at, 'userId', a.user_id, 'userName', a.user_label,
       'dni', a.dni, 'action', a.action, 'module', a.module,
       'entityId', a.entity_id, 'description', a.description) order by a.created_at desc, a.id desc)
-    from (select * from app.audit_logs order by created_at desc, id desc
+    from (select * from app.audit_logs where institution_id = v_user.institution_id
+          order by created_at desc, id desc
           limit least(greatest(coalesce(p_limit, 2000), 1), 5000)) a
   ), '[]'::jsonb);
 end;
@@ -1357,6 +1632,7 @@ begin
       'observations', v_clo.observations, 'closedBy', app.person_json(v_clo.closed_by),
       'closedAt', v_clo.closed_at) end,
     'case', app.acta_case_json(i),
+    'institution', app.acta_institution_json(i.institution_id),
     'metrics', jsonb_build_object(
       'hoursToResolve', case when v_res.id is null then null
         else round(extract(epoch from (v_res.registered_at - i.registered_at)) / 3600.0, 1) end,
@@ -1388,7 +1664,8 @@ begin
 
   insert into app.actas (number, incident_code, seq, kind, content, content_hash, verification_code, issued_by, issued_at)
   values (
-    'ACT-' || substr(p_code, 4) || '-' || lpad(v_seq::text, 2, '0'),
+    -- Colegio ER (instalación original): ACT-2026-0001-01; los demás llevan su prefijo: ACT-SJB-2026-0001-01
+    'ACT-' || case when p_code like 'ER-%' then substr(p_code, 4) else p_code end || '-' || lpad(v_seq::text, 2, '0'),
     p_code, v_seq, p_kind, v_content, v_hash,
     -- Código de verificación: 16 caracteres derivados de la huella + aleatorio (no adivinable)
     upper(regexp_replace(substr(encode(extensions.digest(v_hash || encode(extensions.gen_random_bytes(16), 'hex'), 'sha256'), 'hex'), 1, 16),
@@ -1463,6 +1740,9 @@ begin
     'incidentCode', v_acta.incident_code,
     'contentHash', v_acta.content_hash,
     'version', case when v_summary then 'Resumida' else 'Completa' end,
+    -- Actas anteriores al multi-colegio no traen el encabezado: se usa el nombre actual del colegio
+    'institutionName', coalesce(v_acta.content -> 'institution' ->> 'name',
+                                (select s.name from app.institutions s where s.id = v_user.institution_id)),
     'content', case when v_summary then app.acta_summary_content(v_acta.content) else v_acta.content end);
 end;
 $$;
@@ -1486,14 +1766,19 @@ begin
   select number into v_newer from app.actas
   where incident_code = v_acta.incident_code and status = 'Vigente' and number <> v_acta.number;
 
-  insert into app.audit_logs (user_label, action, module, entity_id, description)
+  insert into app.audit_logs (user_label, action, module, entity_id, description, institution_id)
   values ('Verificación pública', 'Verificación de acta', 'Actas', v_acta.incident_code,
-          format('Se verificó el acta %s.', v_acta.number));
+          format('Se verificó el acta %s.', v_acta.number),
+          (select institution_id from app.incidents where code = v_acta.incident_code));
 
   return jsonb_build_object(
     'valid', true,
     'number', v_acta.number,
     'incidentCode', v_acta.incident_code,
+    -- Actas anteriores al multi-colegio no traen el encabezado: se usa el nombre actual del colegio
+    'institution', coalesce(v_acta.content -> 'institution' ->> 'name',
+                            (select s.name from app.incidents i join app.institutions s on s.id = i.institution_id
+                             where i.code = v_acta.incident_code)),
     'kind', v_acta.kind,
     'status', v_acta.status,
     'issuedAt', v_acta.issued_at,
@@ -1618,6 +1903,7 @@ declare
   v_comment text := app.text_field(p_data, 'comment');
   v_survey app.surveys;
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'survey',
     'Solo quien registró la incidencia puede responder la encuesta, una vez cerrada y una sola vez.');
   if v_rating is null or v_rating not between 1 and 5 then
@@ -1667,8 +1953,9 @@ begin
     perform app.fail('Se admiten como máximo 50 mediciones por envío.');
   end if;
 
-  insert into app.perf_samples (fn, duration_ms, ok, role, device)
-  select x ->> 'fn', round((x ->> 'ms')::numeric)::integer, (x ->> 'ok')::boolean, v_user.role, x ->> 'device'
+  insert into app.perf_samples (fn, duration_ms, ok, role, device, institution_id)
+  select x ->> 'fn', round((x ->> 'ms')::numeric)::integer, (x ->> 'ok')::boolean, v_user.role, x ->> 'device',
+         v_user.institution_id
   from jsonb_array_elements(p_samples) x
   where jsonb_typeof(x) = 'object'
     and coalesce(x ->> 'fn', '') ~ '^[a-z_]{2,40}$'
@@ -1698,7 +1985,8 @@ begin
 
   return (
     with s as (
-      select * from app.perf_samples where created_at >= now() - make_interval(days => v_days)
+      select * from app.perf_samples
+      where created_at >= now() - make_interval(days => v_days) and institution_id = v_user.institution_id
     ),
     agg as (
       select
@@ -1764,7 +2052,7 @@ begin
   end if;
 
   -- ---------------- Calidad de datos (Fase 10) ----------------
-  with inc as (select * from app.incidents),
+  with inc as (select * from app.incidents where institution_id = v_user.institution_id),
   open_inc as (select * from inc where status not in ('Resuelto', 'Cerrado', 'Descartado')),
   checks(ord, dimension, name, severity, total, codes) as (
     select 1, 'Integridad', 'Resueltas o cerradas sin resolución registrada', 'error',
@@ -1823,8 +2111,9 @@ begin
                  and (director_notified_at is null or app.director_late(inc)) order by code)
     union all
     select 12, 'Cumplimiento normativo', 'Medidas decididas sin la versión previa del estudiante', 'error',
-           (select count(distinct incident_code) from app.case_measures),
+           (select count(distinct m.incident_code) from app.case_measures m join inc on inc.code = m.incident_code),
            array(select distinct m.incident_code from app.case_measures m
+                 join inc on inc.code = m.incident_code
                  join app.case_participants p on p.id = m.participant_id
                  where p.statement_status = 'Pendiente' or p.statement_at > m.decided_at order by 1)
     union all
@@ -1849,7 +2138,7 @@ begin
         'resolved', count(*) filter (where status = 'Resuelto'),
         'closed', count(*) filter (where status = 'Cerrado'),
         'discarded', count(*) filter (where status = 'Descartado'))
-      from app.incidents),
+      from app.incidents where institution_id = v_user.institution_id),
 
     -- ---------------- Tiempos de resolución por prioridad ----------------
     -- Desde el registro original hasta la resolución / cierre vigentes (los reabiertos cuentan completo).
@@ -1865,7 +2154,7 @@ begin
                            where x.incident_code = i.code and not x.superseded order by x.id desc limit 1) r on true
         left join lateral (select x.closed_at from app.closures x
                            where x.incident_code = i.code and not x.superseded order by x.id desc limit 1) c on true
-        where i.status <> 'Descartado'
+        where i.status <> 'Descartado' and i.institution_id = v_user.institution_id
       ),
       p(priority, ord) as (values ('Crítica', 1), ('Alta', 2), ('Media', 3), ('Baja', 4))
       select jsonb_build_object(
@@ -1900,12 +2189,13 @@ begin
 
     -- ---------------- Satisfacción (RN-012) ----------------
     'satisfaction', (
-      with s as (select * from app.surveys),
+      with s as (select x.* from app.surveys x join app.incidents i on i.code = x.incident_code
+                 where i.institution_id = v_user.institution_id),
       eligible as (
         select i.code, c.id as closure_id from app.incidents i
         join lateral (select * from app.closures x where x.incident_code = i.code and not x.superseded
                       order by x.id desc limit 1) c on true
-        where i.status = 'Cerrado'
+        where i.status = 'Cerrado' and i.institution_id = v_user.institution_id
           and i.reported_by is distinct from i.responsible_id
           and i.reported_by <> c.closed_by
       )
@@ -1974,7 +2264,8 @@ begin
                          where x.incident_code = i.code and not x.superseded order by x.id desc limit 1) r on true
       left join lateral (select x.id, x.closed_at from app.closures x
                          where x.incident_code = i.code and not x.superseded order by x.id desc limit 1) c on true
-      where (p_from is null or (i.registered_at at time zone 'America/Lima')::date >= p_from)
+      where i.institution_id = v_user.institution_id
+        and (p_from is null or (i.registered_at at time zone 'America/Lima')::date >= p_from)
         and (p_to is null or (i.registered_at at time zone 'America/Lima')::date <= p_to)
     ) x
   ), '[]'::jsonb);
@@ -2109,7 +2400,8 @@ language plpgsql set search_path = app, extensions, pg_temp as $$
 declare
   r record;
 begin
-  for r in select id from app.users where role = 'Administrador' and status = 'Activo' and id <> p_actor loop
+  for r in select id from app.users
+           where role = 'Administrador' and status = 'Activo' and id <> p_actor and institution_id = i.institution_id loop
     perform app.notify(r.id, i.code, format('Falta %s: comunicación a Dirección', lower(p_severity)),
                        format('%s: %s. Confirma que tomaste conocimiento.', i.code, i.title), p_actor);
   end loop;
@@ -2214,6 +2506,7 @@ declare
   v_user app.users := app.session_user(p_token);
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'formal',
     'El registro formal lo realiza el personal de la institución, mientras la incidencia esté abierta.');
   perform app.apply_formal(v_user, v_inc, coalesce(p_data, '{}'::jsonb));
@@ -2232,6 +2525,7 @@ declare
   v_changes text[] := '{}';
   v_value text;
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'case',
     'Solo el personal que atiende el caso puede documentarlo, mientras la incidencia esté abierta.');
   if v_inc.formal_registered_at is null then
@@ -2327,6 +2621,7 @@ declare
   v_user app.users := app.session_user(p_token);
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'acknowledge',
     'Solo Dirección (Administrador) confirma la comunicación de faltas graves o muy graves.');
   update app.incidents set director_ack_by = v_user.id, director_ack_at = now(), updated_at = now()
@@ -2358,6 +2653,7 @@ declare
   v_label text;
   v_today date := (now() at time zone 'America/Lima')::date;
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'case',
     'Solo el personal que atiende el caso puede documentarlo, mientras la incidencia esté abierta.');
   if v_inc.formal_registered_at is null then
@@ -2563,10 +2859,12 @@ begin
   return jsonb_build_object(
     'year', v_year,
     'nextFolio', coalesce((
-      select max(book_folio::int) from app.incidents where book_folio ~ '^[0-9]{1,6}$'), 0) + 1,
+      select max(book_folio::int) from app.incidents
+      where book_folio ~ '^[0-9]{1,6}$' and institution_id = v_user.institution_id), 0) + 1,
     'nextOficio', coalesce((
-      select max((regexp_match(office_number, '([0-9]{1,6})\s*-\s*' || v_year))[1]::int)
-      from app.case_referrals), 0) + 1);
+      select max((regexp_match(r.office_number, '([0-9]{1,6})\s*-\s*' || v_year))[1]::int)
+      from app.case_referrals r join app.incidents i on i.code = r.incident_code
+      where i.institution_id = v_user.institution_id), 0) + 1);
 end;
 $$;
 
@@ -2580,6 +2878,7 @@ declare
   v_label text;
   v_severity_guard boolean;
 begin
+  perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'case',
     'Solo el personal que atiende el caso puede documentarlo, mientras la incidencia esté abierta.');
   if v_reason = '' then
@@ -2620,6 +2919,200 @@ end;
 $$;
 
 -- =====================================================================
+-- RPC: Ajustes del colegio (Administrador = Dirección)
+-- =====================================================================
+create or replace function public.get_institution(p_token text) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+  v_inst app.institutions;
+begin
+  if v_user.role <> 'Administrador' then
+    perform app.forbidden('Solo Dirección (Administrador) puede ver los ajustes del colegio.');
+  end if;
+  select * into v_inst from app.institutions where id = v_user.institution_id;
+  return app.institution_full_json(v_inst) || jsonb_build_object(
+    'license', app.license_status(v_inst.id),
+    'activeUsers', (select count(*) from app.users where institution_id = v_inst.id and status = 'Activo'),
+    'licenses', coalesce((
+      select jsonb_agg(jsonb_build_object('plan', l.plan, 'maxUsers', l.max_users,
+                                          'startsOn', l.starts_on, 'endsOn', l.ends_on)
+                       order by l.ends_on desc, l.id desc)
+      from app.licenses l where l.institution_id = v_inst.id), '[]'::jsonb));
+end;
+$$;
+
+-- El prefijo y el sector los fija la plataforma; el colegio edita sus datos y su escudo.
+create or replace function public.update_institution(p_token text, p_data jsonb) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+  v_inst app.institutions;
+begin
+  if v_user.role <> 'Administrador' then
+    perform app.forbidden('Solo Dirección (Administrador) puede modificar los datos del colegio.');
+  end if;
+  perform app.validate_institution_data(p_data, false);
+
+  update app.institutions set
+    name = app.text_field(p_data, 'name'),
+    codigo_modular = nullif(app.text_field(p_data, 'codigoModular'), ''),
+    ruc = nullif(app.text_field(p_data, 'ruc'), ''),
+    ugel = app.text_field(p_data, 'ugel'),
+    region = app.text_field(p_data, 'region'),
+    address = app.text_field(p_data, 'address'),
+    director_name = app.text_field(p_data, 'directorName'),
+    logo = nullif(app.text_field(p_data, 'logo'), ''),
+    updated_at = now()
+  where id = v_user.institution_id
+  returning * into v_inst;
+
+  perform app.log(v_user, 'Actualización de datos del colegio', 'Ajustes', v_inst.prefix,
+    'Actualizó los datos institucionales que se imprimen en las actas nuevas.');
+  return app.institution_full_json(v_inst);
+end;
+$$;
+
+-- =====================================================================
+-- RPC: Plataforma (dueño del servicio)
+-- Administra colegios y licencias. Por privacidad (Ley 29733: la plataforma es
+-- encargada del tratamiento), nunca ve incidencias ni datos de estudiantes:
+-- solo cifras agregadas de uso.
+-- =====================================================================
+create or replace function public.platform_list_institutions(p_token text) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+begin
+  perform app.require_platform(v_user);
+  return coalesce((
+    select jsonb_agg(app.institution_full_json(s) - 'logo' || jsonb_build_object(
+      'hasLogo', s.logo is not null,
+      'license', app.license_status(s.id),
+      'usage', jsonb_build_object(
+        'activeUsers', (select count(*) from app.users u where u.institution_id = s.id and u.status = 'Activo'),
+        'incidents', (select count(*) from app.incidents i where i.institution_id = s.id),
+        'incidentsLast30Days', (select count(*) from app.incidents i
+                                where i.institution_id = s.id and i.registered_at >= now() - interval '30 days'),
+        'lastActivityAt', (select max(a.created_at) from app.audit_logs a
+                           where a.institution_id = s.id and a.user_id is not null)))
+      order by s.name)
+    from app.institutions s
+  ), '[]'::jsonb);
+end;
+$$;
+
+-- Alta de un colegio con su primer Administrador (Dirección) y su licencia inicial
+create or replace function public.platform_create_institution(p_token text, p_data jsonb) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+  v_prefix text := upper(app.text_field(p_data, 'prefix'));
+  v_admin_data jsonb := coalesce(p_data -> 'admin', '{}'::jsonb) || '{"role": "Administrador"}'::jsonb;
+  v_inst app.institutions;
+  v_admin app.users;
+begin
+  perform app.require_platform(v_user);
+  if v_prefix !~ '^[A-Z]{2,6}$' then
+    perform app.fail('El prefijo del colegio tiene de 2 a 6 letras (se usa en los códigos, por ejemplo SJB-2026-0001).');
+  end if;
+  if exists (select 1 from app.institutions where prefix = v_prefix) then
+    perform app.fail('Ya existe un colegio con ese prefijo.');
+  end if;
+  perform app.validate_institution_data(p_data, true);
+  perform app.validate_user_data(v_admin_data);
+  perform app.validate_password(v_admin_data ->> 'password');
+  perform app.validate_license_data(coalesce(p_data -> 'license', '{}'::jsonb));
+
+  insert into app.institutions (prefix, name, sector, codigo_modular, ruc, ugel, region, address, director_name)
+  values (v_prefix, app.text_field(p_data, 'name'), app.text_field(p_data, 'sector'),
+          nullif(app.text_field(p_data, 'codigoModular'), ''), nullif(app.text_field(p_data, 'ruc'), ''),
+          app.text_field(p_data, 'ugel'), app.text_field(p_data, 'region'),
+          app.text_field(p_data, 'address'), app.text_field(p_data, 'directorName'))
+  returning * into v_inst;
+
+  perform app.insert_license(v_inst.id, p_data -> 'license', v_user.id);
+
+  insert into app.users (dni, nombres, apellidos, email, role, password_hash, must_change_password, institution_id)
+  values (app.text_field(v_admin_data, 'dni'), app.text_field(v_admin_data, 'nombres'),
+          app.text_field(v_admin_data, 'apellidos'), lower(app.text_field(v_admin_data, 'email')), 'Administrador',
+          extensions.crypt(v_admin_data ->> 'password', extensions.gen_salt('bf')), true, v_inst.id)
+  returning * into v_admin;
+
+  perform app.log(v_user, 'Alta de colegio', 'Plataforma', v_inst.prefix,
+    format('Registró el colegio %s (%s) y su Administrador %s.', v_inst.name, v_inst.prefix, app.full_name(v_admin)));
+  return app.institution_full_json(v_inst) || jsonb_build_object(
+    'license', app.license_status(v_inst.id), 'admin', app.user_json(v_admin));
+end;
+$$;
+
+-- Renovación o cambio de plan: agrega un periodo al historial
+create or replace function public.platform_add_license(p_token text, p_institution uuid, p_data jsonb) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+  v_inst app.institutions;
+  v_lic app.licenses;
+begin
+  perform app.require_platform(v_user);
+  select * into v_inst from app.institutions where id = p_institution;
+  if not found then
+    perform app.not_found('Colegio no encontrado.');
+  end if;
+  v_lic := app.insert_license(v_inst.id, p_data, v_user.id);
+  perform app.log(v_user, 'Licencia registrada', 'Plataforma', v_inst.prefix,
+    format('Plan %s del %s al %s para %s.', v_lic.plan, to_char(v_lic.starts_on, 'DD/MM/YYYY'),
+           to_char(v_lic.ends_on, 'DD/MM/YYYY'), v_inst.name));
+  return app.license_json(v_lic) || jsonb_build_object('status', app.license_status(v_inst.id));
+end;
+$$;
+
+create or replace function public.platform_list_licenses(p_token text, p_institution uuid) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+begin
+  perform app.require_platform(v_user);
+  return coalesce((
+    select jsonb_agg(app.license_json(l) order by l.ends_on desc, l.id desc)
+    from app.licenses l where l.institution_id = p_institution), '[]'::jsonb);
+end;
+$$;
+
+-- Suspender (sin acceso) o reactivar un colegio. Suspender no borra datos.
+create or replace function public.platform_set_status(p_token text, p_institution uuid, p_status text, p_reason text)
+returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+  v_reason text := trim(coalesce(p_reason, ''));
+  v_inst app.institutions;
+begin
+  perform app.require_platform(v_user);
+  if p_status not in ('Activa', 'Suspendida') then
+    perform app.fail('Estado no válido.');
+  end if;
+  if p_status = 'Suspendida' and v_reason = '' then
+    perform app.fail('Indica el motivo de la suspensión.');
+  end if;
+  update app.institutions
+  set status = p_status, status_reason = case when p_status = 'Suspendida' then v_reason else '' end, updated_at = now()
+  where id = p_institution
+  returning * into v_inst;
+  if v_inst.id is null then
+    perform app.not_found('Colegio no encontrado.');
+  end if;
+  if p_status = 'Suspendida' then
+    delete from app.sessions s using app.users u where u.id = s.user_id and u.institution_id = v_inst.id;
+  end if;
+  perform app.log(v_user, case when p_status = 'Suspendida' then 'Suspensión de colegio' else 'Reactivación de colegio' end,
+    'Plataforma', v_inst.prefix,
+    format('%s: %s.%s', v_inst.name, lower(p_status), case when v_reason <> '' then ' Motivo: ' || v_reason else '' end));
+  return app.institution_full_json(v_inst) - 'logo' || jsonb_build_object('license', app.license_status(v_inst.id));
+end;
+$$;
+
+-- =====================================================================
 -- Permisos de ejecución: solo las RPC públicas son invocables
 -- =====================================================================
 do $$
@@ -2650,7 +3143,10 @@ begin
     'list_users', 'create_user', 'update_user', 'set_user_status', 'reset_user_password',
     'list_audit', 'list_notifications', 'mark_notifications_read',
     'get_acta', 'verify_acta', 'submit_survey', 'log_perf', 'perf_stats', 'quality_stats', 'report_incidents',
-    'register_formal', 'update_case', 'acknowledge_director', 'case_save', 'case_remove', 'case_suggestions'
+    'register_formal', 'update_case', 'acknowledge_director', 'case_save', 'case_remove', 'case_suggestions',
+    'get_institution', 'update_institution',
+    'platform_list_institutions', 'platform_create_institution', 'platform_add_license',
+    'platform_list_licenses', 'platform_set_status'
   ] loop
     for r in
       select p.oid::regprocedure as sig

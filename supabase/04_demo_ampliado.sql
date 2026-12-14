@@ -218,8 +218,9 @@ begin
     -- Límite para los datos del caso: antes de resolver o, si sigue abierto, antes de ahora
     t_cap := case when stage >= 4 then t_res - interval '10 minutes' else now() - interval '30 minutes' end;
 
-    insert into app.incident_counters (year, last) values (extract(year from v_reg at time zone 'America/Lima')::int, 1)
-    on conflict (year) do update set last = app.incident_counters.last + 1
+    insert into app.incident_counters (institution_id, year, last)
+    values ('00000000-0000-4000-b000-000000000001', extract(year from v_reg at time zone 'America/Lima')::int, 1)
+    on conflict (institution_id, year) do update set last = app.incident_counters.last + 1
     returning last into v_number;
     v_code := format('ER-%s-%s', extract(year from v_reg at time zone 'America/Lima')::int, lpad(v_number::text, 4, '0'));
     if v_first is null then v_first := v_code; end if;

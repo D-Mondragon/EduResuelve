@@ -35,7 +35,7 @@ import {
   isValidEmail,
   isValidPassword,
 } from '../lib/validation'
-import { userRoles, type ManagedUser, type UserFormData, type UserRole } from '../types/user'
+import { userRoles, type ManagedUser, type SchoolRole, type UserFormData, type UserRole } from '../types/user'
 
 type Dialog =
   | { kind: 'form'; user: ManagedUser | null }
@@ -153,7 +153,7 @@ function UserFormModal({ user, onClose, onSaved }: { user: ManagedUser | null; o
           />
         </Field>
         <Field error={errors.role} id="user-role" label="Rol" required>
-          <Select onChange={(e) => update('role', e.target.value as UserRole)} value={values.role}>
+          <Select onChange={(e) => update('role', e.target.value as SchoolRole)} value={values.role}>
             {userRoles.map((role) => (
               <option key={role}>{role}</option>
             ))}

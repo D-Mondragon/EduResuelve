@@ -2,18 +2,28 @@
 -- EduResuelve — 03_seed.sql
 -- Datos de demostración: 8 usuarios y 5 incidencias (ER-2026-0001 … 0005).
 -- Contraseña de todos los usuarios demo: EduResuelve2026
+-- Colegio demo: prefijo ER (multi-colegio). Licencia piloto de dos años.
 -- =====================================================================
 
-insert into app.users (id, code, dni, nombres, apellidos, email, role, status, password_hash, must_change_password, created_at)
+insert into app.institutions (id, prefix, name, sector, ugel, region, director_name)
+values ('00000000-0000-4000-b000-000000000001', 'ER', 'Institución Educativa Demostración', 'Privada',
+        'UGEL 03', 'Lima Metropolitana', 'Greta Demostración')
+on conflict (id) do nothing;
+
+insert into app.licenses (institution_id, plan, max_users, starts_on, ends_on, notes)
+select '00000000-0000-4000-b000-000000000001', 'Piloto', null, '2026-03-01', '2027-12-31', 'Licencia del colegio demo.'
+where not exists (select 1 from app.licenses where institution_id = '00000000-0000-4000-b000-000000000001');
+
+insert into app.users (id, code, dni, nombres, apellidos, email, role, status, password_hash, must_change_password, created_at, institution_id)
 values
-  ('00000000-0000-4000-a000-000000000001', 'USR-0001', '70000001', 'Alicia',  'Ejemplo',      'alicia.ejemplo@example.com',      'Estudiante',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-08-12T14:20:00Z'),
-  ('00000000-0000-4000-a000-000000000002', 'USR-0002', '70000002', 'Bruno',   'Muestra',      'bruno.muestra@example.com',       'Estudiante',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-08-18T09:10:00Z'),
-  ('00000000-0000-4000-a000-000000000003', 'USR-0003', '70000003', 'Camila',  'Ficticia',     'camila.ficticia@example.com',     'Docente',       'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-07-21T11:45:00Z'),
-  ('00000000-0000-4000-a000-000000000004', 'USR-0004', '70000004', 'Damián',  'Simulado',     'damian.simulado@example.com',     'Docente',       'Inactivo', extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-06-09T16:00:00Z'),
-  ('00000000-0000-4000-a000-000000000005', 'USR-0005', '70000005', 'Estela',  'Inventada',    'estela.inventada@example.com',    'Orientador',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-05-27T08:30:00Z'),
-  ('00000000-0000-4000-a000-000000000006', 'USR-0006', '70000006', 'Fabián',  'Imaginario',   'fabian.imaginario@example.com',   'Orientador',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-05-14T13:05:00Z'),
-  ('00000000-0000-4000-a000-000000000007', 'USR-0007', '70000007', 'Greta',   'Demostración', 'greta.demostracion@example.com',  'Administrador', 'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-04-03T10:15:00Z'),
-  ('00000000-0000-4000-a000-000000000008', 'USR-0008', '70000008', 'Hugo',    'Prototipo',    'hugo.prototipo@example.com',      'Administrador', 'Inactivo', extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-03-19T15:40:00Z')
+  ('00000000-0000-4000-a000-000000000001', 'USR-0001', '70000001', 'Alicia',  'Ejemplo',      'alicia.ejemplo@example.com',      'Estudiante',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-08-12T14:20:00Z', '00000000-0000-4000-b000-000000000001'),
+  ('00000000-0000-4000-a000-000000000002', 'USR-0002', '70000002', 'Bruno',   'Muestra',      'bruno.muestra@example.com',       'Estudiante',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-08-18T09:10:00Z', '00000000-0000-4000-b000-000000000001'),
+  ('00000000-0000-4000-a000-000000000003', 'USR-0003', '70000003', 'Camila',  'Ficticia',     'camila.ficticia@example.com',     'Docente',       'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-07-21T11:45:00Z', '00000000-0000-4000-b000-000000000001'),
+  ('00000000-0000-4000-a000-000000000004', 'USR-0004', '70000004', 'Damián',  'Simulado',     'damian.simulado@example.com',     'Docente',       'Inactivo', extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-06-09T16:00:00Z', '00000000-0000-4000-b000-000000000001'),
+  ('00000000-0000-4000-a000-000000000005', 'USR-0005', '70000005', 'Estela',  'Inventada',    'estela.inventada@example.com',    'Orientador',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-05-27T08:30:00Z', '00000000-0000-4000-b000-000000000001'),
+  ('00000000-0000-4000-a000-000000000006', 'USR-0006', '70000006', 'Fabián',  'Imaginario',   'fabian.imaginario@example.com',   'Orientador',    'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-05-14T13:05:00Z', '00000000-0000-4000-b000-000000000001'),
+  ('00000000-0000-4000-a000-000000000007', 'USR-0007', '70000007', 'Greta',   'Demostración', 'greta.demostracion@example.com',  'Administrador', 'Activo',   extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-04-03T10:15:00Z', '00000000-0000-4000-b000-000000000001'),
+  ('00000000-0000-4000-a000-000000000008', 'USR-0008', '70000008', 'Hugo',    'Prototipo',    'hugo.prototipo@example.com',      'Administrador', 'Inactivo', extensions.crypt('EduResuelve2026', extensions.gen_salt('bf')), false, '2026-03-19T15:40:00Z', '00000000-0000-4000-b000-000000000001')
 on conflict (id) do nothing;
 
 select setval('app.user_code_seq', greatest((select count(*) from app.users), 8));
@@ -48,8 +58,8 @@ values
    '00000000-0000-4000-a000-000000000007', '00000000-0000-4000-a000-000000000007', '2026-09-16T15:10:00Z', '2026-09-17T20:40:00Z')
 on conflict (code) do nothing;
 
-insert into app.incident_counters (year, last) values (2026, 5)
-on conflict (year) do update set last = greatest(app.incident_counters.last, 5);
+insert into app.incident_counters (institution_id, year, last) values ('00000000-0000-4000-b000-000000000001', 2026, 5)
+on conflict (institution_id, year) do update set last = greatest(app.incident_counters.last, 5);
 
 -- Historial (horas en hora de Lima convertidas a UTC: +5h)
 insert into app.follow_ups (incident_code, kind, previous_status, new_status, observation, reason, responsible_id, user_id, created_at)

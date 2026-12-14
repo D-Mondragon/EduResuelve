@@ -1,5 +1,10 @@
+import type { InstitutionRef, LicenseStatus } from './institution'
+
+/** Roles dentro de un colegio (los que asigna su Administrador). */
 export const userRoles = ['Estudiante', 'Docente', 'Orientador', 'Administrador'] as const
-export type UserRole = (typeof userRoles)[number]
+export type SchoolRole = (typeof userRoles)[number]
+/** Plataforma: equipo de EduResuelve; administra colegios y licencias, nunca ve incidencias. */
+export type UserRole = SchoolRole | 'Plataforma'
 
 /** Roles que pueden ser responsables de una incidencia (RN-004). */
 export const responsibleRoles: readonly UserRole[] = ['Docente', 'Orientador', 'Administrador']
@@ -22,9 +27,13 @@ export interface User {
   mustChangePassword: boolean
   lastLoginAt: string | null
   createdAt: string
+  /** Solo en la sesión (login, me): colegio y estado de su licencia; null para la plataforma. */
+  institution?: InstitutionRef | null
+  license?: LicenseStatus | null
 }
 
 export interface ManagedUser extends User {
+  role: SchoolRole
   activeAssignments: number
   isLocked: boolean
 }
@@ -42,6 +51,6 @@ export interface UserFormData {
   nombres: string
   apellidos: string
   email: string
-  role: UserRole
+  role: SchoolRole
   password?: string
 }

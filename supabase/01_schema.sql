@@ -418,3 +418,177 @@ create index if not exists notifications_incident_code_fk_idx on app.notificatio
 create index if not exists resolutions_incident_code_fk_idx on app.resolutions (incident_code);
 create index if not exists resolutions_registered_by_fk_idx on app.resolutions (registered_by);
 create index if not exists surveys_user_id_fk_idx on app.surveys (user_id);
+
+-- =====================================================================
+-- Multi-colegio (SaaS) y licencias
+-- Cada colegio (institución) ve solo sus datos. Las tablas raíz llevan
+-- institution_id; las demás lo heredan a través de la incidencia.
+-- Instalaciones existentes: sus datos pasan al colegio con prefijo "ER",
+-- así los códigos (ER-2026-0001) y las actas emitidas siguen siendo válidos.
+-- =====================================================================
+create table if not exists app.institutions (
+  id             uuid primary key default gen_random_uuid(),
+  prefix         text not null unique check (prefix ~ '^[A-Z]{2,6}$'),
+  name           text not null check (length(trim(name)) between 3 and 160),
+  sector         text not null default 'Privada' check (sector in ('Pública', 'Privada')),
+  codigo_modular text check (codigo_modular is null or codigo_modular ~ '^[0-9]{7}$'),
+  ruc            text check (ruc is null or ruc ~ '^[0-9]{11}$'),
+  ugel           text not null default '' check (length(ugel) <= 120),
+  region         text not null default '' check (length(region) <= 60),
+  address        text not null default '' check (length(address) <= 200),
+  director_name  text not null default '' check (length(director_name) <= 120),
+  -- Escudo institucional (data URL PNG/JPEG). Nunca la mascota: va en documentos oficiales.
+  logo           text check (logo is null or (logo ~ '^data:image/(png|jpeg);base64,' and length(logo) <= 150000)),
+  status         text not null default 'Activa' check (status in ('Activa', 'Suspendida')),
+  status_reason  text not null default '' check (length(status_reason) <= 300),
+  created_at     timestamptz not null default now(),
+  updated_at     timestamptz not null default now()
+);
+
+-- Historial de periodos de licencia. La vigente es la de fecha de fin más reciente.
+create table if not exists app.licenses (
+  id             bigserial primary key,
+  institution_id uuid not null references app.institutions (id) on delete cascade,
+  plan           text not null check (plan in ('Piloto', 'Básico', 'Institucional', 'Red')),
+  max_users      integer check (max_users is null or max_users > 0),
+  starts_on      date not null,
+  ends_on        date not null,
+  amount         numeric(10, 2) not null default 0 check (amount >= 0),
+  payment_ref    text not null default '' check (length(payment_ref) <= 120),
+  notes          text not null default '' check (length(notes) <= 500),
+  created_by     uuid references app.users (id),
+  created_at     timestamptz not null default now(),
+  check (ends_on >= starts_on)
+);
+create index if not exists licenses_institution_idx on app.licenses (institution_id, ends_on desc);
+create index if not exists licenses_created_by_fk_idx on app.licenses (created_by);
+
+alter table app.institutions enable row level security;
+alter table app.licenses enable row level security;
+
+-- Columnas de colegio en las tablas raíz
+alter table app.users add column if not exists institution_id uuid references app.institutions (id);
+alter table app.incidents add column if not exists institution_id uuid references app.institutions (id);
+alter table app.audit_logs add column if not exists institution_id uuid references app.institutions (id);
+alter table app.perf_samples add column if not exists institution_id uuid references app.institutions (id);
+alter table app.incident_counters add column if not exists institution_id uuid references app.institutions (id) on delete cascade;
+
+-- Rol de la plataforma (dueño del servicio): no pertenece a ningún colegio
+alter table app.users drop constraint if exists users_role_check;
+alter table app.users add constraint users_role_check
+  check (role in ('Estudiante', 'Docente', 'Orientador', 'Administrador', 'Plataforma'));
+
+-- Datos existentes → colegio "ER" (solo si hay datos sin colegio)
+do $$
+declare
+  v_er constant uuid := '00000000-0000-4000-b000-000000000001';
+begin
+  if exists (select 1 from app.users where institution_id is null and role <> 'Plataforma')
+     or exists (select 1 from app.incidents where institution_id is null)
+     or exists (select 1 from app.incident_counters where institution_id is null) then
+    insert into app.institutions (id, prefix, name)
+    values (v_er, 'ER', 'Institución Educativa')
+    on conflict (id) do nothing;
+    insert into app.licenses (institution_id, plan, starts_on, ends_on, notes)
+    select v_er, 'Piloto', current_date, (date_trunc('year', current_date) + interval '2 years - 1 day')::date,
+           'Licencia inicial creada al migrar a multi-colegio.'
+    where not exists (select 1 from app.licenses where institution_id = v_er);
+
+    update app.users set institution_id = v_er where institution_id is null and role <> 'Plataforma';
+    update app.incidents set institution_id = v_er where institution_id is null;
+    update app.incident_counters set institution_id = v_er where institution_id is null;
+    -- La auditoría es inmutable (RN-009). Única excepción, controlada: completar la columna
+    -- nueva institution_id de los registros anteriores; su contenido no cambia.
+    alter table app.audit_logs disable trigger audit_logs_immutable;
+    update app.audit_logs a set institution_id = v_er
+    where a.institution_id is null
+      and (a.user_id is null or exists (select 1 from app.users u where u.id = a.user_id and u.institution_id = v_er));
+    alter table app.audit_logs enable trigger audit_logs_immutable;
+    insert into app.audit_logs (user_label, action, module, entity_id, description, institution_id)
+    values ('Sistema', 'Migración a multi-colegio', 'Plataforma', 'ER',
+            'Los datos existentes se asignaron al colegio ER. Se completó el colegio en la auditoría anterior, sin modificar su contenido.',
+            v_er);
+    update app.perf_samples set institution_id = v_er where institution_id is null;
+  end if;
+end;
+$$;
+
+alter table app.incidents alter column institution_id set not null;
+alter table app.users drop constraint if exists users_institution_check;
+alter table app.users add constraint users_institution_check
+  check ((role = 'Plataforma') = (institution_id is null));
+
+-- El DNI es único dentro de cada colegio (una persona puede trabajar en dos colegios)
+alter table app.users drop constraint if exists users_dni_key;
+create unique index if not exists users_institution_dni_key on app.users (institution_id, dni)
+  where institution_id is not null;
+create unique index if not exists users_platform_dni_key on app.users (dni) where institution_id is null;
+
+-- Correlativo de incidencias por colegio y año
+do $$
+begin
+  if exists (select 1 from pg_constraint
+             where conrelid = 'app.incident_counters'::regclass and contype = 'p'
+               and array_length(conkey, 1) = 1) then
+    alter table app.incident_counters drop constraint incident_counters_pkey;
+  end if;
+  if not exists (select 1 from pg_constraint
+                 where conrelid = 'app.incident_counters'::regclass and contype = 'p') then
+    alter table app.incident_counters alter column institution_id set not null;
+    alter table app.incident_counters add primary key (institution_id, year);
+  end if;
+end;
+$$;
+
+-- Códigos con el prefijo del colegio: <PREFIJO>-AAAA-NNNN y ACT-[<PREFIJO>-]AAAA-NNNN-SS
+alter table app.incidents drop constraint if exists incidents_code_check;
+alter table app.incidents add constraint incidents_code_check check (code ~ '^[A-Z]{2,6}-[0-9]{4}-[0-9]{4,}$');
+alter table app.actas drop constraint if exists actas_number_check;
+alter table app.actas add constraint actas_number_check
+  check (number ~ '^ACT-([A-Z]{2,6}-)?[0-9]{4}-[0-9]{4,}-[0-9]{2}$');
+
+create index if not exists users_institution_idx on app.users (institution_id);
+create index if not exists incidents_institution_idx on app.incidents (institution_id, updated_at desc);
+create index if not exists audit_logs_institution_idx on app.audit_logs (institution_id, created_at desc);
+create index if not exists perf_samples_institution_idx on app.perf_samples (institution_id, created_at);
+
+-- Defensa en profundidad: la incidencia es del colegio de quien la reporta, y su
+-- responsable debe ser del mismo colegio (aunque una función olvide validarlo).
+create or replace function app.incident_institution_guard() returns trigger
+language plpgsql set search_path = app, extensions, pg_temp as $$
+declare
+  v_reporter uuid;
+begin
+  select institution_id into v_reporter from app.users where id = new.reported_by;
+  if tg_op = 'INSERT' and new.institution_id is null then
+    new.institution_id := v_reporter;
+  end if;
+  if new.institution_id is distinct from v_reporter then
+    raise exception 'La incidencia debe pertenecer al colegio de quien la reporta.' using errcode = 'PT403';
+  end if;
+  if new.responsible_id is not null and not exists (
+       select 1 from app.users where id = new.responsible_id and institution_id = new.institution_id) then
+    raise exception 'El responsable debe pertenecer al mismo colegio.' using errcode = 'PT403';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists incidents_institution_guard on app.incidents;
+create trigger incidents_institution_guard before insert or update of institution_id, reported_by, responsible_id
+  on app.incidents for each row execute function app.incident_institution_guard();
+
+-- La auditoría toma el colegio de quien realiza la acción
+create or replace function app.audit_institution_fill() returns trigger
+language plpgsql set search_path = app, extensions, pg_temp as $$
+begin
+  if new.institution_id is null and new.user_id is not null then
+    select institution_id into new.institution_id from app.users where id = new.user_id;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists audit_logs_institution_fill on app.audit_logs;
+create trigger audit_logs_institution_fill before insert on app.audit_logs
+  for each row execute function app.audit_institution_fill();

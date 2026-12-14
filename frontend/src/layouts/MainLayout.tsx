@@ -1,22 +1,26 @@
 import {
+  Building2,
   ChartColumnBig,
   ClipboardList,
   FileChartColumn,
   FilePlus2,
   LayoutDashboard,
   Menu,
+  Settings,
   ShieldCheck,
   Users,
   X,
   type LucideIcon,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { NavLink, Outlet, useLocation } from 'react-router'
+import { Navigate, NavLink, Outlet, useLocation } from 'react-router'
 import { useCurrentUser } from '../auth/authContext'
 import { Logo } from '../components/Logo'
 import { NotificationBell } from '../components/NotificationBell'
 import { UserMenu } from '../components/UserMenu'
-import { canManageUsers, canViewAudit, canViewQuality, canViewReports } from '../lib/permissions'
+import { Alert } from '../components/ui/Feedback'
+import { licenseNotice } from '../lib/institution'
+import { canEditSettings, canManageUsers, canViewAudit, canViewQuality, canViewReports } from '../lib/permissions'
 import { cn } from '../lib/ui'
 import type { User } from '../types/user'
 
@@ -28,6 +32,8 @@ interface NavItem {
 }
 
 function navigationFor(user: User): NavItem[] {
+  if (user.role === 'Plataforma') return [{ label: 'Colegios y licencias', to: '/plataforma', icon: Building2 }]
+  const writable = user.license?.writable !== false
   const items: NavItem[] = [
     { label: 'Inicio', to: '/dashboard', icon: LayoutDashboard },
     {
@@ -36,12 +42,13 @@ function navigationFor(user: User): NavItem[] {
       icon: ClipboardList,
       end: true,
     },
-    { label: 'Registrar incidencia', to: '/incidencias/nueva', icon: FilePlus2 },
   ]
+  if (writable) items.push({ label: 'Registrar incidencia', to: '/incidencias/nueva', icon: FilePlus2 })
   if (canViewReports(user.role)) items.push({ label: 'Reportes', to: '/reportes', icon: FileChartColumn })
   if (canViewQuality(user.role)) items.push({ label: 'Calidad', to: '/calidad', icon: ChartColumnBig })
   if (canManageUsers(user.role)) items.push({ label: 'Usuarios', to: '/usuarios', icon: Users })
   if (canViewAudit(user.role)) items.push({ label: 'Auditoría', to: '/auditoria', icon: ShieldCheck })
+  if (canEditSettings(user.role)) items.push({ label: 'Ajustes del colegio', to: '/ajustes', icon: Settings })
   return items
 }
 
@@ -77,6 +84,7 @@ function MainLayout() {
   const location = useLocation()
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [lastPath, setLastPath] = useState(location.pathname)
+  const notice = licenseNotice(user.license, user.role === 'Administrador')
 
   // Cierra el menú móvil al cambiar de página
   if (lastPath !== location.pathname) {
@@ -90,6 +98,11 @@ function MainLayout() {
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [drawerOpen])
+
+  // La cuenta de la plataforma solo administra colegios y licencias (nunca ve incidencias)
+  if (user.role === 'Plataforma' && !location.pathname.startsWith('/plataforma')) {
+    return <Navigate replace to="/plataforma" />
+  }
 
   return (
     <div className="min-h-screen bg-canvas text-ink">
@@ -109,7 +122,12 @@ function MainLayout() {
           <Navigation items={items} />
         </div>
         <p className="border-t border-line px-5 py-4 text-xs leading-5 text-muted">
-          Sesión: <span className="font-medium text-ink-2">{user.role}</span>
+          {user.institution && (
+            <span className="block truncate font-medium text-ink-2" title={user.institution.name}>
+              {user.institution.name}
+            </span>
+          )}
+          Sesión: <span className="font-medium text-ink-2">{user.role === 'Plataforma' ? 'Equipo EduResuelve' : user.role}</span>
         </p>
       </aside>
 
@@ -161,6 +179,11 @@ function MainLayout() {
         </header>
 
         <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8 lg:px-8 print:max-w-none print:p-0" id="contenido" tabIndex={-1}>
+          {notice && (
+            <Alert className="mb-6 print:hidden" title={notice.title} tone={notice.tone}>
+              {notice.body}
+            </Alert>
+          )}
           <Outlet />
         </main>
       </div>

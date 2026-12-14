@@ -83,8 +83,20 @@ export interface ActaCase {
 }
 
 /** Copia fija de lo documentado. En la versión resumida (Estudiante) faltan los campos opcionales. */
+/** Encabezado del colegio copiado en el acta al emitirla (las actas anteriores no lo traen). */
+export interface ActaInstitution {
+  name: string
+  codigoModular: string | null
+  ugel: string
+  region: string
+  address: string
+  directorName: string
+  logo: string | null
+}
+
 export interface ActaContent {
   kind: ActaKind
+  institution?: ActaInstitution
   incident: {
     code: string
     title: string
@@ -149,6 +161,8 @@ export interface Acta extends ActaMeta {
   contentHash: string
   version: 'Completa' | 'Resumida'
   content: ActaContent
+  /** Nombre del colegio: el del encabezado del acta o, en actas anteriores, el actual. */
+  institutionName: string
 }
 
 export type ActaVerification =
@@ -167,4 +181,6 @@ export type ActaVerification =
       replacedReason: string | null
       currentNumber: string | null
       hashPrefix: string
+      /** Colegio que emitió el acta */
+      institution: string | null
     }

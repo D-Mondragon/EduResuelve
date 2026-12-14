@@ -1,12 +1,13 @@
-import { ChevronDown, Eye, EyeOff, IdCard, LockKeyhole, LogIn } from 'lucide-react'
-import { useState, type FormEvent } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router'
+import { ChevronDown, Eye, EyeOff, IdCard, LockKeyhole, LogIn, School } from 'lucide-react'
+import { useRef, useState, type FormEvent } from 'react'
+import { Link, useLocation, useNavigate, useParams } from 'react-router'
 import { useAuth } from '../auth/authContext'
 import { Logo } from '../components/Logo'
 import { ThemeToggle } from '../components/ThemeToggle'
 import { Button } from '../components/ui/Button'
 import { Alert } from '../components/ui/Feedback'
 import { controlClass } from '../components/ui/Field'
+import { normalizeSchoolCode, rememberedSchool, rememberSchool } from '../lib/institution'
 import { cn } from '../lib/ui'
 
 const demoUsers = [
@@ -22,10 +23,15 @@ function LoginPage() {
   const { login, sessionMessage } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
+  // Enlace directo del colegio (/c/SJB) o código recordado en este equipo
+  const { prefix } = useParams()
+  const [school, setSchool] = useState(() => normalizeSchoolCode(prefix ?? rememberedSchool()))
+  const [showSchool, setShowSchool] = useState(() => school !== '')
+  const schoolRef = useRef<HTMLInputElement>(null)
   const [dni, setDni] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
-  const [errors, setErrors] = useState<{ dni?: string; password?: string }>({})
+  const [errors, setErrors] = useState<{ dni?: string; password?: string; school?: string }>({})
   const [formError, setFormError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
@@ -34,18 +40,27 @@ function LoginPage() {
     const nextErrors: typeof errors = {}
     if (!/^\d{8}$/.test(dni)) nextErrors.dni = 'El DNI debe tener 8 dígitos.'
     if (!password) nextErrors.password = 'Ingresa tu contraseña.'
+    if (showSchool && school && !/^[A-Z]{2,6}$/.test(school)) nextErrors.school = 'El código del colegio tiene de 2 a 6 letras.'
     setErrors(nextErrors)
     setFormError('')
     if (Object.keys(nextErrors).length > 0) return
 
     setSubmitting(true)
-    const error = await login(dni, password)
+    const code = showSchool ? school : ''
+    const failure = await login(dni, password, code || undefined)
     setSubmitting(false)
-    if (error) {
-      setFormError(error)
-      setPassword('')
+    if (failure) {
+      setFormError(failure.error)
+      if (failure.needsInstitution) {
+        // La contraseña no se borra: solo falta el código del colegio
+        setShowSchool(true)
+        window.setTimeout(() => schoolRef.current?.focus(), 0)
+      } else {
+        setPassword('')
+      }
       return
     }
+    rememberSchool(code || null)
     const from = (location.state as { from?: string } | null)?.from
     navigate(from && from !== '/login' ? from : '/dashboard', { replace: true })
   }
@@ -80,6 +95,41 @@ function LoginPage() {
             )}
 
             <form className="mt-6 space-y-5" noValidate onSubmit={handleSubmit}>
+              {showSchool && (
+                <div>
+                  <label className="block text-sm font-medium text-ink-2" htmlFor="school">
+                    Código del colegio
+                  </label>
+                  <div className="relative mt-1.5">
+                    <School aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-5 -translate-y-1/2 text-muted" />
+                    <input
+                      aria-describedby={errors.school ? 'school-error' : 'school-hint'}
+                      aria-invalid={errors.school ? true : undefined}
+                      autoCapitalize="characters"
+                      autoComplete="organization"
+                      className={cn(controlClass, 'pl-10 font-mono tracking-wider')}
+                      id="school"
+                      onChange={(event) => {
+                        setSchool(normalizeSchoolCode(event.target.value))
+                        setErrors((current) => ({ ...current, school: undefined }))
+                      }}
+                      placeholder="SJB"
+                      ref={schoolRef}
+                      value={school}
+                    />
+                  </div>
+                  {errors.school ? (
+                    <p className="mt-1.5 text-sm text-rose-700 dark:text-rose-400" id="school-error">
+                      {errors.school}
+                    </p>
+                  ) : (
+                    <p className="mt-1.5 text-xs text-muted" id="school-hint">
+                      Es el prefijo de los códigos de tu colegio (p. ej., SJB-2026-0001). Te lo da Dirección.
+                    </p>
+                  )}
+                </div>
+              )}
+
               <div>
                 <label className="block text-sm font-medium text-ink-2" htmlFor="dni">
                   DNI
@@ -90,7 +140,7 @@ function LoginPage() {
                     aria-describedby={errors.dni ? 'dni-error' : undefined}
                     aria-invalid={errors.dni ? true : undefined}
                     autoComplete="username"
-                    autoFocus
+                    autoFocus={!showSchool || school !== ''}
                     className={cn(controlClass, 'pl-10 tracking-wider')}
                     id="dni"
                     inputMode="numeric"
@@ -153,6 +203,17 @@ function LoginPage() {
             <p className="mt-5 text-center text-xs leading-5 text-muted">
               ¿Olvidaste tu contraseña? Solicita al administrador que la restablezca.
             </p>
+            {!showSchool && (
+              <p className="mt-2 text-center text-xs text-muted">
+                <button
+                  className="font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                  onClick={() => setShowSchool(true)}
+                  type="button"
+                >
+                  ¿Trabajas en más de un colegio?
+                </button>
+              </p>
+            )}
           </section>
 
           <p className="mt-4 text-center text-sm text-muted">

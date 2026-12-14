@@ -29,6 +29,8 @@ import type { UserRole } from '../types/user'
 // Pantallas pesadas que no todos usan: se descargan al abrirlas (bundle inicial < 500 kB)
 const ActaPage = lazy(() => import('../pages/ActaPage'))
 const IncidentCasePage = lazy(() => import('../pages/IncidentCasePage'))
+const SettingsPage = lazy(() => import('../pages/SettingsPage'))
+const PlatformPage = lazy(() => import('../pages/PlatformPage'))
 
 function Deferred({ children }: { children: ReactNode }) {
   const { pathname } = useLocation()
@@ -100,6 +102,15 @@ export function AppRoutes() {
         }
         path="/login"
       />
+      {/* Enlace directo del colegio: precarga su código en el ingreso */}
+      <Route
+        element={
+          <PublicOnly>
+            <LoginPage />
+          </PublicOnly>
+        }
+        path="/c/:prefix"
+      />
       {/* Pública: verificación de actas impresas (sin sesión) */}
       <Route element={<VerifyActaPage />} path="/verificar" />
       <Route element={<RequireAuth />}>
@@ -148,6 +159,26 @@ export function AppRoutes() {
               </RequireRole>
             }
             path="/auditoria"
+          />
+          <Route
+            element={
+              <RequireRole roles={['Administrador']}>
+                <Deferred>
+                  <SettingsPage />
+                </Deferred>
+              </RequireRole>
+            }
+            path="/ajustes"
+          />
+          <Route
+            element={
+              <RequireRole roles={['Plataforma']}>
+                <Deferred>
+                  <PlatformPage />
+                </Deferred>
+              </RequireRole>
+            }
+            path="/plataforma"
           />
           <Route element={<NotFoundPage />} path="*" />
         </Route>

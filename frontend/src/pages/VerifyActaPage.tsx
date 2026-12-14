@@ -6,7 +6,6 @@ import { ThemeToggle } from '../components/ThemeToggle'
 import { Button } from '../components/ui/Button'
 import { Alert } from '../components/ui/Feedback'
 import { controlClass } from '../components/ui/Field'
-import { institutionName } from '../lib/acta'
 import { api, ApiError } from '../lib/api'
 import { formatDate, formatDateTime } from '../lib/format'
 import type { ActaVerification } from '../types/acta'
@@ -84,8 +83,8 @@ function VerifyActaPage() {
               <div>
                 <h1 className="text-xl font-semibold text-ink">Verificar un acta de resolución</h1>
                 <p className="mt-1 text-sm leading-6 text-muted">
-                  Ingresa el código de verificación impreso al pie del acta para confirmar que fue emitida por{' '}
-                  {institutionName()} y si sigue vigente. No se muestran datos personales.
+                  Ingresa el código de verificación impreso al pie del acta para confirmar que es auténtica, qué
+                  colegio la emitió y si sigue vigente. No se muestran datos personales.
                 </p>
               </div>
             </div>
@@ -155,6 +154,7 @@ function VerifyActaPage() {
                 </div>
               </div>
               <dl className="mt-5 divide-y divide-line border-t border-line">
+                {result.institution && <Row label="Colegio">{result.institution}</Row>}
                 <Row label="Número de acta">
                   <span className="font-mono">{result.number}</span>
                 </Row>
