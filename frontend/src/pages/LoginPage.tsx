@@ -17,7 +17,8 @@ const demoUsers = [
   { dni: '70000001', label: 'Estudiante', name: 'Alicia Ejemplo' },
 ]
 
-const showDemo = import.meta.env.VITE_SHOW_DEMO_USERS !== 'false'
+// Las cuentas de demostración solo se muestran en desarrollo local o si se habilitan expresamente
+const showDemo = import.meta.env.DEV || import.meta.env.VITE_SHOW_DEMO_USERS === 'true'
 
 function LoginPage() {
   const { login, sessionMessage } = useAuth()

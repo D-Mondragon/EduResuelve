@@ -1,0 +1,13 @@
+{
+  // Cloudflare Workers (solo archivos estáticos, sin script): sirve el build de Vite.
+  // Build en Cloudflare: `npm run build:cloudflare` (genera dist/ y dist/_headers desde vercel.json).
+  // Deploy: `npx wrangler deploy`.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "eduresuelve",
+  "compatibility_date": "2026-12-15",
+  "assets": {
+    "directory": "./dist",
+    // Las rutas de la app (/incidencias/ER-2026-0001, /verificar, /c/SJB…) devuelven index.html
+    "not_found_handling": "single-page-application"
+  }
+}

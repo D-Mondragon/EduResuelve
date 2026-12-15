@@ -24,3 +24,25 @@ describe('Cabeceras de seguridad de producción (vercel.json)', () => {
     expect(headers['X-Content-Type-Options']).toBe('nosniff')
   })
 })
+
+describe('Cabeceras en Cloudflare (dist/_headers generado desde vercel.json)', () => {
+  it('CP-UI-53: el _headers de Cloudflare lleva la misma CSP y la caché larga solo en /assets/*', async () => {
+    const { toCloudflareHeaders } = await import('../../scripts/cloudflare-headers.mjs')
+    const file = toCloudflareHeaders(vercel)
+    const [all, assets] = file.trim().split('\n\n')
+    expect(all.split('\n')[0]).toBe('/*')
+    expect(all).toContain(`  Content-Security-Policy: ${headers['Content-Security-Policy']}`)
+    expect(all).toContain('  X-Frame-Options: DENY')
+    expect(all).not.toContain('Cache-Control')
+    expect(assets).toBe('/assets/*\n  Cache-Control: public, max-age=31536000, immutable')
+  })
+
+  it('CP-UI-54: rechaza patrones de vercel.json que Cloudflare no entiende o cabeceras duplicadas', async () => {
+    const { toCloudflareHeaders } = await import('../../scripts/cloudflare-headers.mjs')
+    expect(() => toCloudflareHeaders({ headers: [{ source: '/(a|b)', headers: [] }] })).toThrow()
+    const dup = [{ key: 'X-A', value: '1' }]
+    expect(() =>
+      toCloudflareHeaders({ headers: [{ source: '/(.*)', headers: dup }, { source: '/assets/(.*)', headers: dup }] }),
+    ).toThrow(/dos reglas/)
+  })
+})
