@@ -1,4 +1,4 @@
-import { Ban, Building2, CalendarPlus, History, Play, Plus, RefreshCw, Users } from 'lucide-react'
+import { Ban, Building2, CalendarPlus, History, KeyRound, Play, Plus, RefreshCw, UserCog, UserPlus, Users } from 'lucide-react'
 import { useCallback, useState, type FormEvent, type ReactNode } from 'react'
 import { LicenseBadge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
@@ -19,6 +19,7 @@ import {
   type NewInstitutionData,
   type PlatformInstitution,
 } from '../types/institution'
+import type { User } from '../types/user'
 
 /** Fecha ISO desplazada en años y días (UTC, sin desfase de zona horaria). */
 function shiftDate(iso: string, years: number, days: number): string {
@@ -365,9 +366,159 @@ function HistoryModal({ school, onClose }: { school: PlatformInstitution; onClos
   )
 }
 
+type AdminForm = NewInstitutionData['admin']
+
+function emptyAdmin(): AdminForm {
+  return { dni: '', nombres: '', apellidos: '', email: '', password: generateTemporaryPassword() }
+}
+
+/** Administradores (Dirección) de un colegio: alta y recuperación del acceso. */
+function AdminsModal({ school, onClose, onChanged }: { school: PlatformInstitution; onClose: () => void; onChanged: () => void }) {
+  const load = useCallback(() => api.platformAdmins(school.id), [school.id])
+  const { data, error, loading, reload } = useAsync<User[]>(load)
+  const [form, setForm] = useState<AdminForm | null>(null)
+  const [formError, setFormError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [resetting, setResetting] = useState<string | null>(null)
+  // Contraseña temporal recién creada o restablecida, para entregarla al Administrador
+  const [issued, setIssued] = useState<{ name: string; dni: string; password: string } | null>(null)
+  const { notify } = useToast()
+  const set = (key: keyof AdminForm, v: string) => setForm((c) => (c ? { ...c, [key]: v } : c))
+
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!form) return
+    setFormError('')
+    setSaving(true)
+    try {
+      const admin = await api.platformCreateAdmin(school.id, form)
+      setIssued({ name: admin.fullName, dni: admin.dni, password: form.password })
+      setForm(null)
+      void reload(true)
+      onChanged()
+    } catch (e) {
+      setFormError(errorMessage(e, 'No se pudo crear el Administrador.'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function reset(admin: User) {
+    const password = generateTemporaryPassword()
+    setResetting(admin.id)
+    try {
+      await api.platformResetAdminPassword(admin.id, password)
+      setIssued({ name: admin.fullName, dni: admin.dni, password })
+    } catch (e) {
+      notify(errorMessage(e, 'No se pudo restablecer la contraseña.'), 'error')
+    } finally {
+      setResetting(null)
+    }
+  }
+
+  return (
+    <Modal description={`${school.name} · código ${school.prefix}`} onClose={onClose} open size="lg" title="Administradores del colegio">
+      <div className="space-y-4">
+        <p className="text-sm text-ink-2">
+          Cuentas de Dirección del colegio. Desde aquí puedes darle acceso a un colegio o recuperarlo si su Administrador
+          olvidó la contraseña. El resto del personal lo gestiona el propio colegio.
+        </p>
+
+        {issued && (
+          <Alert tone="success">
+            <p>
+              Entrega a <strong>{issued.name}</strong> (DNI {issued.dni}, colegio <span className="font-mono">{school.prefix}</span>)
+              esta contraseña temporal por un canal privado. Deberá cambiarla al ingresar.
+            </p>
+            <p className="mt-2 rounded-lg bg-surface px-3 py-2 text-center font-mono text-lg text-ink">{issued.password}</p>
+          </Alert>
+        )}
+
+        {loading && <LoadingState />}
+        {error && <ErrorState error={error} />}
+        {data &&
+          (data.length === 0 ? (
+            <Alert tone="warning">Este colegio no tiene Administradores. Crea uno para que pueda ingresar.</Alert>
+          ) : (
+            <ul className="divide-y divide-line rounded-lg border border-line">
+              {data.map((a) => (
+                <li className="flex flex-wrap items-center justify-between gap-3 px-4 py-3" key={a.id}>
+                  <div className="min-w-0">
+                    <p className="font-medium text-ink">
+                      {a.fullName}{' '}
+                      <span className={a.status === 'Activo' ? 'text-xs text-emerald-700 dark:text-emerald-400' : 'text-xs text-muted'}>
+                        · {a.status}
+                      </span>
+                    </p>
+                    <p className="text-xs text-muted">
+                      DNI {a.dni} · {a.email} · último ingreso {a.lastLoginAt ? formatDateTime(a.lastLoginAt) : 'nunca'}
+                    </p>
+                  </div>
+                  {a.status === 'Activo' && (
+                    <Button
+                      icon={KeyRound}
+                      loading={resetting === a.id}
+                      onClick={() => void reset(a)}
+                      size="sm"
+                      variant="secondary"
+                    >
+                      Restablecer contraseña
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          ))}
+
+        {form ? (
+          <form className="space-y-4 rounded-lg border border-line p-4" noValidate onSubmit={(e) => void create(e)}>
+            <p className="text-sm font-semibold text-ink">Nuevo Administrador</p>
+            {formError && <Alert tone="error">{formError}</Alert>}
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field id="adm-dni" label="DNI" required>
+                <Input inputMode="numeric" onChange={(e) => set('dni', e.target.value.replace(/\D/g, '').slice(0, 8))} value={form.dni} />
+              </Field>
+              <Field id="adm-email" label="Correo" required>
+                <Input onChange={(e) => set('email', e.target.value)} type="email" value={form.email} />
+              </Field>
+              <Field id="adm-nombres" label="Nombres" required>
+                <Input onChange={(e) => set('nombres', e.target.value)} value={form.nombres} />
+              </Field>
+              <Field id="adm-apellidos" label="Apellidos" required>
+                <Input onChange={(e) => set('apellidos', e.target.value)} value={form.apellidos} />
+              </Field>
+              <Field className="sm:col-span-2" hint="Deberá cambiarla en su primer ingreso." id="adm-password" label="Contraseña temporal" required>
+                <Input className="font-mono" onChange={(e) => set('password', e.target.value)} value={form.password} />
+              </Field>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button onClick={() => setForm(null)} variant="secondary">
+                Cancelar
+              </Button>
+              <Button loading={saving} type="submit">
+                Crear Administrador
+              </Button>
+            </div>
+          </form>
+        ) : (
+          <Button
+            icon={UserPlus}
+            onClick={() => {
+              setFormError('')
+              setForm(emptyAdmin())
+            }}
+          >
+            Agregar Administrador
+          </Button>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
 type Dialog =
   | { kind: 'new' }
-  | { kind: 'license' | 'status' | 'history'; school: PlatformInstitution }
+  | { kind: 'license' | 'status' | 'history' | 'admins'; school: PlatformInstitution }
   | { kind: 'created'; password: string }
   | null
 
@@ -464,6 +615,14 @@ function PlatformPage() {
                           Renovar
                         </Button>
                         <Button
+                          aria-label={`Administradores de ${s.name}`}
+                          icon={UserCog}
+                          onClick={() => setDialog({ kind: 'admins', school: s })}
+                          size="sm"
+                          title="Administradores"
+                          variant="ghost"
+                        />
+                        <Button
                           aria-label={`Historial de licencias de ${s.name}`}
                           icon={History}
                           onClick={() => setDialog({ kind: 'history', school: s })}
@@ -513,6 +672,9 @@ function PlatformPage() {
       {dialog?.kind === 'license' && <LicenseModal onClose={close} onSaved={saved} school={dialog.school} />}
       {dialog?.kind === 'status' && <StatusModal onClose={close} onSaved={saved} school={dialog.school} />}
       {dialog?.kind === 'history' && <HistoryModal onClose={close} school={dialog.school} />}
+      {dialog?.kind === 'admins' && (
+        <AdminsModal onChanged={() => void reload(true)} onClose={close} school={dialog.school} />
+      )}
     </div>
   )
 }

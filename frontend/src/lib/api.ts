@@ -274,6 +274,11 @@ export const api = {
   platformLicenses: (institutionId: string) => authed<License[]>('platform_list_licenses', { p_institution: institutionId }),
   platformSetStatus: (institutionId: string, status: 'Activa' | 'Suspendida', reason: string) =>
     authed<PlatformInstitution>('platform_set_status', { p_institution: institutionId, p_status: status, p_reason: reason }),
+  platformAdmins: (institutionId: string) => authed<User[]>('platform_list_admins', { p_institution: institutionId }),
+  platformCreateAdmin: (institutionId: string, data: NewInstitutionData['admin']) =>
+    authed<User>('platform_create_admin', { p_institution: institutionId, p_data: data }),
+  platformResetAdminPassword: (userId: string, password: string) =>
+    authed<User>('platform_reset_admin_password', { p_id: userId, p_new_password: password }),
 }
 
 export interface LoginResult {

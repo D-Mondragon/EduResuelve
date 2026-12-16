@@ -3112,6 +3112,82 @@ begin
 end;
 $$;
 
+-- Administradores (Dirección) de un colegio. La plataforma solo ve y gestiona esta cuenta de
+-- contacto, para dar acceso al colegio o recuperarlo: nunca al resto del personal ni a estudiantes.
+create or replace function public.platform_list_admins(p_token text, p_institution uuid) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+begin
+  perform app.require_platform(v_user);
+  if not exists (select 1 from app.institutions where id = p_institution) then
+    perform app.not_found('Colegio no encontrado.');
+  end if;
+  return coalesce((
+    select jsonb_agg(app.user_json(u) order by u.status, u.apellidos, u.nombres)
+    from app.users u where u.institution_id = p_institution and u.role = 'Administrador'), '[]'::jsonb);
+end;
+$$;
+
+create or replace function public.platform_create_admin(p_token text, p_institution uuid, p_data jsonb) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+  v_data jsonb := coalesce(p_data, '{}'::jsonb) || '{"role": "Administrador"}'::jsonb;
+  v_inst app.institutions;
+  v_admin app.users;
+begin
+  perform app.require_platform(v_user);
+  select * into v_inst from app.institutions where id = p_institution;
+  if not found then
+    perform app.not_found('Colegio no encontrado.');
+  end if;
+  perform app.validate_user_data(v_data);
+  perform app.validate_password(v_data ->> 'password');
+  if exists (select 1 from app.users where dni = app.text_field(v_data, 'dni') and institution_id = v_inst.id) then
+    perform app.fail('Ya existe un usuario con ese DNI en este colegio.');
+  end if;
+  perform app.check_user_limit(v_inst.id);
+
+  insert into app.users (dni, nombres, apellidos, email, role, password_hash, must_change_password, institution_id)
+  values (app.text_field(v_data, 'dni'), app.text_field(v_data, 'nombres'), app.text_field(v_data, 'apellidos'),
+          lower(app.text_field(v_data, 'email')), 'Administrador',
+          extensions.crypt(v_data ->> 'password', extensions.gen_salt('bf')), true, v_inst.id)
+  returning * into v_admin;
+
+  perform app.log(v_user, 'Alta de Administrador', 'Plataforma', v_inst.prefix,
+    format('Creó a %s (%s) como Administrador de %s.', app.full_name(v_admin), v_admin.code, v_inst.name));
+  return app.user_json(v_admin);
+end;
+$$;
+
+-- Recupera el acceso de un Administrador: clave temporal, desbloqueo y cierre de sus sesiones.
+-- No reactiva cuentas inactivas (eso lo decide el colegio).
+create or replace function public.platform_reset_admin_password(p_token text, p_id uuid, p_new_password text)
+returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_user app.users := app.session_user(p_token);
+  v_admin app.users;
+begin
+  perform app.require_platform(v_user);
+  perform app.validate_password(p_new_password);
+  update app.users
+  set password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf')),
+      must_change_password = true, failed_attempts = 0, locked_until = null, updated_at = now()
+  where id = p_id and role = 'Administrador' and institution_id is not null
+  returning * into v_admin;
+  if v_admin.id is null then
+    perform app.not_found('Administrador no encontrado.');
+  end if;
+  delete from app.sessions where user_id = v_admin.id;
+  perform app.log(v_user, 'Restablecimiento de contraseña', 'Plataforma',
+    (select prefix from app.institutions where id = v_admin.institution_id),
+    format('Restableció la contraseña del Administrador %s (%s).', app.full_name(v_admin), v_admin.code));
+  return app.user_json(v_admin);
+end;
+$$;
+
 -- =====================================================================
 -- Permisos de ejecución: solo las RPC públicas son invocables
 -- =====================================================================
@@ -3146,7 +3222,8 @@ begin
     'register_formal', 'update_case', 'acknowledge_director', 'case_save', 'case_remove', 'case_suggestions',
     'get_institution', 'update_institution',
     'platform_list_institutions', 'platform_create_institution', 'platform_add_license',
-    'platform_list_licenses', 'platform_set_status'
+    'platform_list_licenses', 'platform_set_status',
+    'platform_list_admins', 'platform_create_admin', 'platform_reset_admin_password'
   ] loop
     for r in
       select p.oid::regprocedure as sig

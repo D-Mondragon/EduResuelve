@@ -33,9 +33,11 @@ describe('Multi-colegio: aislamiento y licencias', () => {
   }
 
   async function setLicenseEnd(institutionId: string, daysFromToday: number) {
+    // "Hoy" en hora de Lima, como app.license_status (en UTC falla de 19:00 a 24:00 en Perú)
     await t.db.query(
-      `update app.licenses set starts_on = least(starts_on, current_date + $2::int), ends_on = current_date + $2::int
-       where institution_id = $1`, [institutionId, daysFromToday])
+      `with d as (select (now() at time zone 'America/Lima')::date + $2::int as day)
+       update app.licenses set starts_on = least(starts_on, d.day), ends_on = d.day
+       from d where institution_id = $1`, [institutionId, daysFromToday])
   }
 
   beforeEach(async () => {
@@ -294,6 +296,45 @@ describe('Multi-colegio: aislamiento y licencias', () => {
     expect(old).toEqual(before)
   })
 
+  it('CP-TEN-14: la plataforma agrega un Administrador y recupera su acceso, sin ver al resto del personal', async () => {
+    const admins = await t.rpc('platform_list_admins', { p_token: platform, p_institution: schoolBId })
+    expect(admins.map((u: any) => u.dni)).toEqual([B_ADMIN_DNI])
+    // Solo Administradores: el personal de ER (docentes, orientadores) no aparece
+    const erAdmins = await t.rpc('platform_list_admins', {
+      p_token: platform, p_institution: '00000000-0000-4000-b000-000000000001' })
+    expect(erAdmins.every((u: any) => u.role === 'Administrador')).toBe(true)
+    expect(erAdmins.map((u: any) => u.id)).not.toContain(USER_ID.estela)
+
+    const second = await t.rpc('platform_create_admin', { p_token: platform, p_institution: schoolBId, p_data: {
+      dni: '71111120', nombres: 'Luis', apellidos: 'Subdirector', email: 'Luis@Example.com', password: 'Temporal2027', role: 'Docente' } })
+    expect(second).toMatchObject({ role: 'Administrador', email: 'luis@example.com', mustChangePassword: true })
+    await t.expectError(t.rpc('platform_create_admin', { p_token: platform, p_institution: schoolBId, p_data: {
+      dni: '71111120', nombres: 'X', apellidos: 'Y', email: 'x@example.com', password: 'Temporal2027' } }), 'P0001', 'DNI')
+    const luis = await loginDni('71111120', 'Temporal2027')
+    expect((await t.rpc('me', { p_token: luis })).institution.prefix).toBe('SJB')
+
+    // Recuperación: nueva clave temporal, se cierran sus sesiones y se desbloquea
+    await t.db.query('update app.users set failed_attempts = 5, locked_until = now() + interval \'1 hour\' where id = $1', [adminBId])
+    await t.rpc('platform_reset_admin_password', { p_token: platform, p_id: adminBId, p_new_password: 'Recupera2027' })
+    await t.expectError(t.rpc('me', { p_token: adminB }), 'PT401')
+    expect((await t.rpc('me', { p_token: await loginDni(B_ADMIN_DNI, 'Recupera2027') })).mustChangePassword).toBe(true)
+
+    // Solo Administradores, y solo la plataforma
+    await t.expectError(t.rpc('platform_reset_admin_password', {
+      p_token: platform, p_id: USER_ID.camila, p_new_password: 'Recupera2027' }), 'PT404')
+    await t.expectError(t.rpc('platform_list_admins', { p_token: adminA, p_institution: schoolBId }), 'PT403')
+    await t.expectError(t.rpc('platform_create_admin', { p_token: adminA, p_institution: schoolBId, p_data: {} }), 'PT403')
+    await t.expectError(t.rpc('platform_reset_admin_password', {
+      p_token: adminA, p_id: adminBId, p_new_password: 'Recupera2027' }), 'PT403')
+
+    // Respeta el límite de usuarios del plan (3)
+    await t.rpc('platform_create_admin', { p_token: platform, p_institution: schoolBId, p_data: {
+      dni: '71111121', nombres: 'Ana', apellidos: 'Tres', email: 'ana3@example.com', password: 'Temporal2027' } })
+    await t.expectError(t.rpc('platform_create_admin', { p_token: platform, p_institution: schoolBId, p_data: {
+      dni: '71111122', nombres: 'Ana', apellidos: 'Cuatro', email: 'ana4@example.com', password: 'Temporal2027' } }),
+      'P0001', 'hasta 3')
+  })
+
   it('CP-TEN-13: toda RPC pública está cubierta por estas pruebas o es pública a propósito', async () => {
     const { rows } = await t.db.query<{ name: string }>(
       `select distinct p.proname as name from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -317,6 +358,7 @@ describe('Multi-colegio: aislamiento y licencias', () => {
       // colegio y plataforma
       'get_institution', 'update_institution', 'platform_list_institutions', 'platform_create_institution',
       'platform_add_license', 'platform_list_licenses', 'platform_set_status',
+      'platform_list_admins', 'platform_create_admin', 'platform_reset_admin_password',
     ])
     expect(rows.map((r) => r.name).filter((n) => !reviewed.has(n))).toEqual([])
   })

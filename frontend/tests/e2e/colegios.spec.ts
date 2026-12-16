@@ -118,4 +118,35 @@ test.describe.serial('Multi-colegio y licencias', () => {
     await expect(page.getByRole('navigation', { name: 'Navegación principal' }).getByRole('link', { name: 'Registrar incidencia' }))
       .toBeVisible()
   })
+
+  test('E2E-COL-05: la plataforma agrega un Administrador y restablece su contraseña', async ({ page }) => {
+    await platformLogin(page)
+    await page.getByRole('row', { name: /Prueba Activo/ }).getByRole('button', { name: /Administradores de/ }).click()
+    const dialog = page.getByRole('dialog', { name: 'Administradores del colegio' })
+    await expect(dialog).toContainText(ADMIN_DNI)
+
+    await dialog.getByRole('button', { name: 'Agregar Administrador' }).click()
+    await dialog.getByLabel('DNI').fill('71000002')
+    await dialog.getByLabel('Correo').fill('subdireccion.qrs@example.com')
+    await dialog.getByLabel('Nombres').fill('Luis')
+    await dialog.getByLabel('Apellidos').fill('Subdirector')
+    await dialog.getByLabel('Contraseña temporal').fill('Temporal2027')
+    await dialog.getByRole('button', { name: 'Crear Administrador' }).click()
+    await expect(dialog.getByRole('status').filter({ hasText: 'Temporal2027' })).toBeVisible()
+    await expect(dialog.getByRole('listitem').filter({ hasText: 'Luis Subdirector' })).toBeVisible()
+
+    await dialog.getByRole('listitem').filter({ hasText: 'Luis Subdirector' })
+      .getByRole('button', { name: 'Restablecer contraseña' }).click()
+    await expect(dialog.getByRole('status').filter({ hasText: 'Luis Subdirector' })).not.toContainText('Temporal2027')
+    const temporary = (await dialog.locator('p.font-mono').textContent())?.trim() ?? ''
+    expect(temporary.length).toBeGreaterThanOrEqual(10)
+
+    // El nuevo Administrador ingresa con la clave restablecida
+    await page.evaluate(() => localStorage.clear())
+    await page.goto('/c/QRS')
+    await page.getByLabel('DNI').fill('71000002')
+    await page.getByLabel('Contraseña', { exact: true }).fill(temporary)
+    await page.getByRole('button', { name: 'Ingresar' }).click()
+    await expect(page).toHaveURL(/\/cambiar-contrasena$/)
+  })
 })
