@@ -20,7 +20,7 @@ import { NotificationBell } from '../components/NotificationBell'
 import { UserMenu } from '../components/UserMenu'
 import { Alert } from '../components/ui/Feedback'
 import { licenseNotice } from '../lib/institution'
-import { canEditSettings, canManageUsers, canViewAudit, canViewQuality, canViewReports } from '../lib/permissions'
+import { canEditSettings, canManageUsers, canViewAudit, canViewReports } from '../lib/permissions'
 import { cn } from '../lib/ui'
 import type { User } from '../types/user'
 
@@ -32,7 +32,12 @@ interface NavItem {
 }
 
 function navigationFor(user: User): NavItem[] {
-  if (user.role === 'Plataforma') return [{ label: 'Colegios y licencias', to: '/plataforma', icon: Building2 }]
+  if (user.role === 'Plataforma') {
+    return [
+      { label: 'Colegios y licencias', to: '/plataforma', icon: Building2, end: true },
+      { label: 'Calidad del servicio', to: '/plataforma/calidad', icon: ChartColumnBig },
+    ]
+  }
   const writable = user.license?.writable !== false
   const items: NavItem[] = [
     { label: 'Inicio', to: '/dashboard', icon: LayoutDashboard },
@@ -45,7 +50,6 @@ function navigationFor(user: User): NavItem[] {
   ]
   if (writable) items.push({ label: 'Registrar incidencia', to: '/incidencias/nueva', icon: FilePlus2 })
   if (canViewReports(user.role)) items.push({ label: 'Reportes', to: '/reportes', icon: FileChartColumn })
-  if (canViewQuality(user.role)) items.push({ label: 'Calidad', to: '/calidad', icon: ChartColumnBig })
   if (canManageUsers(user.role)) items.push({ label: 'Usuarios', to: '/usuarios', icon: Users })
   if (canViewAudit(user.role)) items.push({ label: 'Auditoría', to: '/auditoria', icon: ShieldCheck })
   if (canEditSettings(user.role)) items.push({ label: 'Ajustes del colegio', to: '/ajustes', icon: Settings })

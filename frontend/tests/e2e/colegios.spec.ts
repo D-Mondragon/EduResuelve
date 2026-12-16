@@ -40,7 +40,7 @@ test.describe.serial('Multi-colegio y licencias', () => {
     await platformLogin(page)
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('Colegios y licencias')
     const nav = page.getByRole('navigation', { name: 'Navegación principal' })
-    await expect(nav.getByRole('link')).toHaveCount(1)
+    await expect(nav.getByRole('link')).toHaveText(['Colegios y licencias', 'Calidad del servicio'])
     // Intentar abrir incidencias lleva de vuelta a la plataforma
     await page.goto('/incidencias')
     await expect(page).toHaveURL(/\/plataforma$/)

@@ -5,12 +5,14 @@ const sample = (fn: string, ms: number, ok = true, device = 'Escritorio') => ({ 
 
 describe('Tiempos de respuesta (RNF-001)', () => {
   let t: TestDb
-  let admin: string
+  let platform: string
   let estudiante: string
 
   beforeEach(async () => {
     t = await setupDb()
-    admin = await t.login('greta')
+    // El rendimiento del servicio lo ve la plataforma (todos los colegios), no los colegios
+    await t.db.query(`select app.create_platform_user('79999999', 'Equipo', 'EduResuelve', 'equipo@example.com', 'Plataforma2027')`)
+    platform = (await t.rpc('login', { p_dni: '79999999', p_password: 'Plataforma2027' })).token
     estudiante = await t.login('alicia')
   })
 
@@ -70,7 +72,7 @@ describe('Tiempos de respuesta (RNF-001)', () => {
       p_samples: [sample('get_incident', 5000, false, 'Móvil'), sample('get_incident', 1000, true, 'Móvil')],
     })
 
-    const stats = await t.rpc('perf_stats', { p_token: admin, p_days: 7 })
+    const stats = await t.rpc('perf_stats', { p_token: platform, p_days: 7 })
     expect(stats.thresholdMs).toBe(3000)
     expect(stats.overall).toMatchObject({ count: 22, maxMs: 5000, underThresholdPct: 95.5, errorPct: 4.5 })
     const list_ = stats.byOperation.find((o: { operation: string }) => o.operation === 'list_incidents')
@@ -80,12 +82,11 @@ describe('Tiempos de respuesta (RNF-001)', () => {
     expect(movil).toMatchObject({ count: 2, underThresholdPct: 50 })
   })
 
-  it('CP-PERF-06: solo Orientación y Administración ven las estadísticas; sin datos responde vacío', async () => {
-    await t.expectError(t.rpc('perf_stats', { p_token: estudiante }), 'PT403')
-    const docente = await t.login('camila')
-    await t.expectError(t.rpc('perf_stats', { p_token: docente }), 'PT403')
-    const orientador = await t.login('estela')
-    const empty = await t.rpc('perf_stats', { p_token: orientador, p_days: 500 })
+  it('CP-PERF-06: solo la plataforma ve las estadísticas; sin datos responde vacío', async () => {
+    for (const who of ['alicia', 'camila', 'estela', 'greta'] as const) {
+      await t.expectError(t.rpc('perf_stats', { p_token: await t.login(who) }), 'PT403')
+    }
+    const empty = await t.rpc('perf_stats', { p_token: platform, p_days: 500 })
     expect(empty).toMatchObject({ days: 90, overall: { count: 0 }, byOperation: [], byDevice: [] })
   })
 })

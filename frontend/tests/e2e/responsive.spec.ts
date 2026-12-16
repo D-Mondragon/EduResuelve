@@ -27,7 +27,6 @@ test.describe('Diseño responsive (móvil)', () => {
       '/incidencias/ER-2026-0003/convivencia',
       '/usuarios',
       '/reportes',
-      '/calidad',
       '/auditoria',
     ]) {
       await page.goto(path)

@@ -20,7 +20,6 @@ import IncidentSurveyPage from '../pages/IncidentSurveyPage'
 import IncidentsPage from '../pages/IncidentsPage'
 import LoginPage from '../pages/LoginPage'
 import NotFoundPage from '../pages/NotFoundPage'
-import QualityPage from '../pages/QualityPage'
 import ReportsPage from '../pages/ReportsPage'
 import UsersPage from '../pages/UsersPage'
 import VerifyActaPage from '../pages/VerifyActaPage'
@@ -31,6 +30,7 @@ const ActaPage = lazy(() => import('../pages/ActaPage'))
 const IncidentCasePage = lazy(() => import('../pages/IncidentCasePage'))
 const SettingsPage = lazy(() => import('../pages/SettingsPage'))
 const PlatformPage = lazy(() => import('../pages/PlatformPage'))
+const QualityPage = lazy(() => import('../pages/QualityPage'))
 
 function Deferred({ children }: { children: ReactNode }) {
   const { pathname } = useLocation()
@@ -146,14 +146,6 @@ export function AppRoutes() {
           />
           <Route
             element={
-              <RequireRole roles={['Orientador', 'Administrador']}>
-                <QualityPage />
-              </RequireRole>
-            }
-            path="/calidad"
-          />
-          <Route
-            element={
               <RequireRole roles={['Administrador']}>
                 <AuditPage />
               </RequireRole>
@@ -179,6 +171,16 @@ export function AppRoutes() {
               </RequireRole>
             }
             path="/plataforma"
+          />
+          <Route
+            element={
+              <RequireRole roles={['Plataforma']}>
+                <Deferred>
+                  <QualityPage />
+                </Deferred>
+              </RequireRole>
+            }
+            path="/plataforma/calidad"
           />
           <Route element={<NotFoundPage />} path="*" />
         </Route>

@@ -14,9 +14,9 @@ export function canViewReports(role: UserRole | undefined): boolean {
   return isManager(role)
 }
 
-/** Panel de calidad: Orientación y Administración. */
+/** Calidad del servicio (rendimiento y calidad de datos de todos los colegios): solo la plataforma. */
 export function canViewQuality(role: UserRole | undefined): boolean {
-  return isManager(role)
+  return role === 'Plataforma'
 }
 
 export function canViewAudit(role: UserRole | undefined): boolean {

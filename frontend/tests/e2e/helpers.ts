@@ -11,6 +11,17 @@ export const USERS = {
   admin: { dni: '70000007', name: 'Greta Demostración' },
 } as const
 
+/** Cuenta de la plataforma del emulador local (scripts/local-api.mjs). */
+export const PLATFORM_DNI = '70000099'
+
+export async function platformLogin(page: Page) {
+  await page.goto('/login')
+  await page.getByLabel('DNI').fill(PLATFORM_DNI)
+  await page.getByLabel('Contraseña', { exact: true }).fill(PASSWORD)
+  await page.getByRole('button', { name: 'Ingresar' }).click()
+  await expect(page).toHaveURL(/\/plataforma$/)
+}
+
 export async function login(page: Page, dni: string, password = PASSWORD) {
   await page.goto('/login')
   await page.getByLabel('DNI').fill(dni)

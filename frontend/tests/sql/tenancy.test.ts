@@ -241,8 +241,14 @@ describe('Multi-colegio: aislamiento y licencias', () => {
   })
 
   it('CP-TEN-11: la plataforma no ve incidencias, usuarios ni datos de estudiantes', async () => {
-    const forbidden = ['list_users', 'list_audit', 'quality_stats', 'perf_stats', 'get_institution']
+    const forbidden = ['list_users', 'list_audit', 'get_institution']
     for (const fn of forbidden) await t.expectError(t.rpc(fn, { p_token: platform }), 'PT403')
+    // Calidad del servicio: cifras de todos los colegios, sin códigos de incidencia
+    await t.rpc('create_incident', { p_token: adminB, p_data: validIncident })
+    const quality = await t.rpc('quality_stats', { p_token: platform })
+    expect(quality.totals.incidents).toBe(6)
+    expect(JSON.stringify(quality)).not.toMatch(/(ER|SJB)-\d{4}-\d{4}/)
+    await t.expectError(t.rpc('perf_stats', { p_token: adminA }), 'PT403')
     expect(await t.rpc('list_incidents', { p_token: platform })).toEqual([])
     await t.expectError(t.rpc('get_incident', { p_token: platform, p_code: 'ER-2026-0001' }), 'PT404')
     await t.expectError(t.rpc('get_acta', { p_token: platform, p_number: 'ACT-2026-0004-02' }), 'PT404')

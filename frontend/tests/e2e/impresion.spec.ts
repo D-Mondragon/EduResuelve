@@ -1,5 +1,5 @@
 import { expect, test, type Page } from './fixtures'
-import { login, USERS } from './helpers'
+import { login, platformLogin, USERS } from './helpers'
 
 /**
  * Los reportes impresos ("Guardar como PDF") no deben desbordar la hoja.
@@ -33,9 +33,9 @@ async function expectFitsPrintedPage(page: Page, width: number) {
 }
 
 test.describe('Impresión de reportes (PDF)', () => {
-  test('E2E-PRINT-01: el panel de calidad cabe en una hoja A4 vertical', async ({ page }) => {
-    await login(page, USERS.admin.dni)
-    await page.goto('/calidad')
+  test('E2E-PRINT-01: la calidad del servicio cabe en una hoja A4 vertical', async ({ page }) => {
+    await platformLogin(page)
+    await page.goto('/plataforma/calidad')
     await page.getByRole('region', { name: 'Calidad de los datos' }).waitFor()
     await expectFitsPrintedPage(page, A4_VERTICAL)
   })

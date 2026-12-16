@@ -17,6 +17,7 @@ import {
 import { useCallback, useMemo, useRef, type KeyboardEvent, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { useQueryParams } from '../hooks/useQueryParams'
+import { DataQualitySection, ResolutionSection, SatisfactionSection } from '../components/quality/QualitySections'
 import { useCurrentUser } from '../auth/authContext'
 import { Badge, PriorityBadge, StatusBadge } from '../components/ui/Badge'
 import { Pagination } from '../components/ui/Pagination'
@@ -753,9 +754,41 @@ function ReportsPage() {
               .
             </p>
           )}
+
+          <ManagementIndicators />
         </>
       )}
     </div>
+  )
+}
+
+/** Controles de gestión que el colegio puede corregir: plazos normativos y casos sin movimiento. */
+const managementDimensions = new Set(['Cumplimiento normativo', 'Actualización'])
+
+/** Indicadores de gestión sobre todo el historial: tiempos frente a la meta, satisfacción y cumplimiento. */
+function ManagementIndicators() {
+  const load = useCallback(() => api.qualityStats(), [])
+  const { data, error, loading, reload } = useAsync(load)
+  if (loading && !data) return <LoadingState label="Calculando indicadores…" />
+  if (error && !data) return <ErrorState error={error} onRetry={() => reload()} />
+  if (!data) return null
+  const checks = data.dataQuality.checks.filter((c) => managementDimensions.has(c.dimension))
+  return (
+    <section aria-label="Indicadores de gestión" className="space-y-6">
+      <div>
+        <h2 className="text-lg font-semibold text-ink">Indicadores de gestión</h2>
+        <p className="text-sm text-muted">
+          Sobre todo el historial del colegio. Metas por prioridad: Crítica ≤ 24 h, Alta ≤ 3 días, Media ≤ 7 días, Baja ≤ 15 días.
+        </p>
+      </div>
+      <ResolutionSection data={data.resolution} />
+      <SatisfactionSection data={data.satisfaction} />
+      <DataQualitySection
+        data={{ ...data.dataQuality, checks }}
+        description="Plazos y registros que exige la norma (D.S. 021-2026-MINEDU) y casos abiertos sin movimiento."
+        title="Cumplimiento normativo y seguimiento"
+      />
+    </section>
   )
 }
 

@@ -1971,7 +1971,7 @@ begin
 end;
 $$;
 
--- Estadísticas de rendimiento para el panel de calidad (Orientador / Administrador)
+-- Estadísticas de rendimiento del servicio: solo la plataforma, sobre todos los colegios (sin datos personales)
 create or replace function public.perf_stats(p_token text, p_days integer default 30) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 declare
@@ -1979,14 +1979,12 @@ declare
   v_days integer := least(greatest(coalesce(p_days, 30), 1), 90);
   v_threshold integer := 3000;
 begin
-  if not app.is_manager(v_user) then
-    perform app.forbidden('Solo Orientación o Administración puede ver las métricas de calidad.');
-  end if;
+  perform app.require_platform(v_user);
 
   return (
     with s as (
       select * from app.perf_samples
-      where created_at >= now() - make_interval(days => v_days) and institution_id = v_user.institution_id
+      where created_at >= now() - make_interval(days => v_days)
     ),
     agg as (
       select
@@ -2045,14 +2043,17 @@ create or replace function public.quality_stats(p_token text) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 declare
   v_user app.users := app.session_user(p_token);
+  -- Colegio: solo el suyo. Plataforma: todos los colegios, en cifras y sin códigos de incidencia.
+  v_inst uuid := v_user.institution_id;
+  v_platform boolean := v_user.role = 'Plataforma';
   v_checks jsonb;
 begin
-  if not app.is_manager(v_user) then
+  if not (app.is_manager(v_user) or v_platform) then
     perform app.forbidden('Solo Orientación o Administración puede ver las métricas de calidad.');
   end if;
 
   -- ---------------- Calidad de datos (Fase 10) ----------------
-  with inc as (select * from app.incidents where institution_id = v_user.institution_id),
+  with inc as (select * from app.incidents where v_platform or institution_id = v_inst),
   open_inc as (select * from inc where status not in ('Resuelto', 'Cerrado', 'Descartado')),
   checks(ord, dimension, name, severity, total, codes) as (
     select 1, 'Integridad', 'Resueltas o cerradas sin resolución registrada', 'error',
@@ -2126,7 +2127,7 @@ begin
            'dimension', dimension, 'check', name, 'severity', severity,
            'total', total, 'affected', cardinality(codes),
            'okPct', case when total = 0 then 100 else round(100.0 * (total - cardinality(codes)) / total, 1) end,
-           'codes', to_jsonb(codes[1:10])) order by ord), '[]'::jsonb)
+           'codes', case when v_platform then '[]'::jsonb else to_jsonb(codes[1:10]) end) order by ord), '[]'::jsonb)
   into v_checks
   from checks;
 
@@ -2138,7 +2139,7 @@ begin
         'resolved', count(*) filter (where status = 'Resuelto'),
         'closed', count(*) filter (where status = 'Cerrado'),
         'discarded', count(*) filter (where status = 'Descartado'))
-      from app.incidents where institution_id = v_user.institution_id),
+      from app.incidents where v_platform or institution_id = v_inst),
 
     -- ---------------- Tiempos de resolución por prioridad ----------------
     -- Desde el registro original hasta la resolución / cierre vigentes (los reabiertos cuentan completo).
@@ -2154,7 +2155,7 @@ begin
                            where x.incident_code = i.code and not x.superseded order by x.id desc limit 1) r on true
         left join lateral (select x.closed_at from app.closures x
                            where x.incident_code = i.code and not x.superseded order by x.id desc limit 1) c on true
-        where i.status <> 'Descartado' and i.institution_id = v_user.institution_id
+        where i.status <> 'Descartado' and (v_platform or i.institution_id = v_inst)
       ),
       p(priority, ord) as (values ('Crítica', 1), ('Alta', 2), ('Media', 3), ('Baja', 4))
       select jsonb_build_object(
@@ -2174,8 +2175,8 @@ begin
             'medianHoursToClose', round((percentile_cont(0.5) within group (order by h_clo))::numeric, 1),
             'open', count(*) filter (where status not in ('Resuelto', 'Cerrado')),
             'overdueOpen', count(*) filter (where status not in ('Resuelto', 'Cerrado') and age > target),
-            'overdueCodes', coalesce(to_jsonb(array_agg(code order by registered_at)
-                              filter (where status not in ('Resuelto', 'Cerrado') and age > target)), '[]'::jsonb))
+            'overdueCodes', case when v_platform then '[]'::jsonb else coalesce(to_jsonb(array_agg(code order by registered_at)
+                              filter (where status not in ('Resuelto', 'Cerrado') and age > target)), '[]'::jsonb) end)
           from t where t.priority = p.priority) order by p.ord)
       )
       from p
@@ -2190,12 +2191,12 @@ begin
     -- ---------------- Satisfacción (RN-012) ----------------
     'satisfaction', (
       with s as (select x.* from app.surveys x join app.incidents i on i.code = x.incident_code
-                 where i.institution_id = v_user.institution_id),
+                 where v_platform or i.institution_id = v_inst),
       eligible as (
         select i.code, c.id as closure_id from app.incidents i
         join lateral (select * from app.closures x where x.incident_code = i.code and not x.superseded
                       order by x.id desc limit 1) c on true
-        where i.status = 'Cerrado' and i.institution_id = v_user.institution_id
+        where i.status = 'Cerrado' and (v_platform or i.institution_id = v_inst)
           and i.reported_by is distinct from i.responsible_id
           and i.reported_by <> c.closed_by
       )

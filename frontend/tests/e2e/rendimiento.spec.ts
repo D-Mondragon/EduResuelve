@@ -1,5 +1,5 @@
 import { expect, test } from './fixtures'
-import { login, logout, PASSWORD, USERS } from './helpers'
+import { login, logout, PASSWORD, PLATFORM_DNI, USERS } from './helpers'
 
 const API = 'http://localhost:54330/rest/v1/rpc'
 
@@ -26,8 +26,8 @@ test.describe('Tiempos de respuesta (RNF-001)', () => {
     expect(samples.every((x) => Number.isInteger(x.ms) && x.ms >= 0 && x.ok && x.device === 'Escritorio')).toBe(true)
     expect(JSON.stringify(sent)).not.toContain(USERS.estudiante.dni) // anónimo
 
-    // El servidor las guardó y las estadísticas (Orientación/Administración) las incluyen
-    const auth = await request.post(`${API}/login`, { data: { p_dni: USERS.admin.dni, p_password: PASSWORD } })
+    // El servidor las guardó y las estadísticas del servicio (plataforma) las incluyen
+    const auth = await request.post(`${API}/login`, { data: { p_dni: PLATFORM_DNI, p_password: PASSWORD } })
     const { token } = await auth.json()
     const stats = await (await request.post(`${API}/perf_stats`, { data: { p_token: token, p_days: 1 } })).json()
     expect(stats.overall.count).toBeGreaterThanOrEqual(samples.length)

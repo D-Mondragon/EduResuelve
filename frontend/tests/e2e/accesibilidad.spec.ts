@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from './fixtures'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { login, logout, USERS } from './helpers'
+import { login, logout, platformLogin, USERS } from './helpers'
 
 /**
  * Auditoría automática de accesibilidad (WCAG 2.2 A/AA) con axe-core en todas las pantallas,
@@ -40,7 +40,6 @@ const adminPages: Array<[string, string]> = [
   ['Resolución', '/incidencias/ER-2026-0003/resolucion'],
   ['Cierre', '/incidencias/ER-2026-0005/cierre'],
   ['Acta de resolución', '/incidencias/ER-2026-0004/acta/ACT-2026-0004-02'],
-  ['Panel de calidad', '/calidad'],
   ['Reportes', '/reportes'],
   ['Usuarios', '/usuarios'],
   ['Auditoría', '/auditoria'],
@@ -71,6 +70,12 @@ test.describe('Accesibilidad automática (axe-core, WCAG 2.2 AA)', () => {
       await audit(page, 'Inicio (Estudiante)', theme)
       await page.goto('/incidencias/ER-2026-0004/encuesta')
       await audit(page, 'Encuesta de satisfacción', theme)
+      await logout(page)
+
+      await platformLogin(page)
+      await audit(page, 'Plataforma: colegios y licencias', theme)
+      await page.goto('/plataforma/calidad')
+      await audit(page, 'Plataforma: calidad del servicio', theme)
       await logout(page)
     })
   }

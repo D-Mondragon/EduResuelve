@@ -105,10 +105,19 @@ describe('Panel de calidad (tiempos de resolución, calidad de datos, satisfacci
     expect(q.satisfaction.ratingDistribution[1]).toEqual({ rating: 2, count: 1 })
   })
 
-  it('CP-CAL-07: solo Orientación y Administración acceden al panel', async () => {
+  it('CP-CAL-07: Orientación y Administración ven su colegio; la plataforma, cifras de todos sin códigos', async () => {
     for (const who of ['alicia', 'camila'] as const) {
       await t.expectError(t.rpc('quality_stats', { p_token: await t.login(who) }), 'PT403')
     }
-    await expect(t.rpc('quality_stats', { p_token: await t.login('estela') })).resolves.toBeTruthy()
+    const school = await t.rpc('quality_stats', { p_token: await t.login('estela') })
+    expect(school.dataQuality.checks.some((c: { codes: string[] }) => c.codes.length > 0)).toBe(true)
+
+    await t.db.query(`select app.create_platform_user('79999999', 'Equipo', 'EduResuelve', 'equipo@example.com', 'Plataforma2027')`)
+    const platform = (await t.rpc('login', { p_dni: '79999999', p_password: 'Plataforma2027' })).token
+    const all = await t.rpc('quality_stats', { p_token: platform })
+    expect(all.totals.incidents).toBe(school.totals.incidents)
+    expect(all.dataQuality.checks.map((c: { affected: number }) => c.affected))
+      .toEqual(school.dataQuality.checks.map((c: { affected: number }) => c.affected))
+    expect(JSON.stringify(all)).not.toMatch(/ER-\d{4}-\d{4}/)
   })
 })
