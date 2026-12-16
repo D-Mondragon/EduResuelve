@@ -1,7 +1,8 @@
 {
   // Cloudflare Workers (solo archivos estáticos, sin script): sirve el build de Vite.
   // Build en Cloudflare: `npm run build:cloudflare` (genera dist/ y dist/_headers desde vercel.json).
-  // Deploy: `npx wrangler deploy`.
+  // Deploy: `npx wrangler deploy`. Workers Builds lo ejecuta en cada push a main
+  // (raíz `frontend`, sin builds de vista previa). URL: https://eduresuelve.eduresuelve.workers.dev
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "eduresuelve",
   "compatibility_date": "2026-12-15",
