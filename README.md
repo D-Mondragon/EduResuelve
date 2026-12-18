@@ -4,7 +4,7 @@ Sistema web para **registrar, atender y documentar incidencias escolares** confo
 convivencia escolar: D.S. 021-2026-MINEDU (registro formal del incidente), R.M. 383-2025-MINEDU (protocolos de
 violencia escolar y SíseVe), Ley 29719 y Ley 29733 (protección de datos personales).
 
-**Producción:** <https://eduresuelve.vercel.app>
+**Producción:** <https://eduresuelve.eduresuelve.workers.dev> (Colegio Demo: <https://eduresuelve.eduresuelve.workers.dev/c/DEMO>)
 
 ## Funciones principales
 
