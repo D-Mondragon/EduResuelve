@@ -242,6 +242,7 @@ language sql immutable set search_path = app, extensions, pg_temp as $$
     'fullName', u.nombres || ' ' || u.apellidos,
     'email', u.email,
     'role', u.role,
+    'gradeSection', u.grade_section,
     'status', u.status,
     'mustChangePassword', u.must_change_password,
     'lastLoginAt', u.last_login_at,
@@ -1313,6 +1314,12 @@ begin
 end;
 $$;
 
+-- Grado y sección normalizado ("3.° B"); solo aplica a estudiantes
+create or replace function app.grade_for(p_role text, p_grade text) returns text
+language sql immutable set search_path = app, extensions, pg_temp as $$
+  select case when p_role = 'Estudiante' then nullif(regexp_replace(trim(coalesce(p_grade, '')), '\s+', ' ', 'g'), '') end;
+$$;
+
 create or replace function app.validate_user_data(p_data jsonb) returns void
 language plpgsql set search_path = app, extensions, pg_temp as $$
 begin
@@ -1325,11 +1332,19 @@ begin
   if app.text_field(p_data, 'apellidos') = '' then
     perform app.fail('Ingresa los apellidos.');
   end if;
-  if app.text_field(p_data, 'email') !~* '^[^@\s]+@[^@\s]+\.[^@\s]+$' then
-    perform app.fail('Ingresa un correo electrónico válido.');
-  end if;
   if app.text_field(p_data, 'role') not in ('Estudiante', 'Docente', 'Orientador', 'Administrador') then
     perform app.fail('Selecciona un rol válido.');
+  end if;
+  -- El correo es opcional solo para estudiantes (muchos no tienen uno propio)
+  if app.text_field(p_data, 'email') = '' then
+    if app.text_field(p_data, 'role') <> 'Estudiante' then
+      perform app.fail('Ingresa un correo electrónico válido.');
+    end if;
+  elsif app.text_field(p_data, 'email') !~* '^[^@\s]+@[^@\s]+\.[^@\s]+$' then
+    perform app.fail('Ingresa un correo electrónico válido.');
+  end if;
+  if length(app.text_field(p_data, 'gradeSection')) > 20 then
+    perform app.fail('El grado y sección admite hasta 20 caracteres.');
   end if;
 end;
 $$;
@@ -1368,9 +1383,10 @@ begin
   end if;
   perform app.check_user_limit(v_admin.institution_id);
 
-  insert into app.users (dni, nombres, apellidos, email, role, password_hash, must_change_password, institution_id)
+  insert into app.users (dni, nombres, apellidos, email, role, grade_section, password_hash, must_change_password, institution_id)
   values (app.text_field(p_data, 'dni'), app.text_field(p_data, 'nombres'), app.text_field(p_data, 'apellidos'),
-          lower(app.text_field(p_data, 'email')), app.text_field(p_data, 'role'),
+          nullif(lower(app.text_field(p_data, 'email')), ''), app.text_field(p_data, 'role'),
+          app.grade_for(app.text_field(p_data, 'role'), app.text_field(p_data, 'gradeSection')),
           extensions.crypt(p_data ->> 'password', extensions.gen_salt('bf')), true, v_admin.institution_id)
   returning * into v_new;
 
@@ -1412,8 +1428,9 @@ begin
     dni = app.text_field(p_data, 'dni'),
     nombres = app.text_field(p_data, 'nombres'),
     apellidos = app.text_field(p_data, 'apellidos'),
-    email = lower(app.text_field(p_data, 'email')),
+    email = nullif(lower(app.text_field(p_data, 'email')), ''),
     role = app.text_field(p_data, 'role'),
+    grade_section = app.grade_for(app.text_field(p_data, 'role'), app.text_field(p_data, 'gradeSection')),
     updated_at = now()
   where id = p_id
   returning * into v_new;
@@ -3206,6 +3223,273 @@ begin
 end;
 $$;
 
+-- =====================================================================
+-- Carga masiva de usuarios (CSV)
+-- La clave es el DNI dentro del colegio: una nueva carga solo crea a
+-- los que faltan; los existentes no se tocan salvo que el Administrador
+-- marque, fila por fila, que quiere actualizar sus datos. Nunca cambia
+-- contraseñas, estados ni borra a quien no aparece en el archivo.
+-- =====================================================================
+
+-- Contraseña temporal aleatoria (letras y números, sin caracteres ambiguos)
+create or replace function app.random_password() returns text
+language plpgsql volatile set search_path = app, extensions, pg_temp as $$
+declare
+  c_letters constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz';
+  c_digits constant text := '23456789';
+  v_bytes bytea := extensions.gen_random_bytes(10);
+  v text := '';
+begin
+  for i in 0..7 loop
+    v := v || substr(c_letters || c_digits, 1 + get_byte(v_bytes, i) % 56, 1);
+  end loop;
+  return v || substr(c_digits, 1 + get_byte(v_bytes, 8) % 8, 1) || substr(c_letters, 1 + get_byte(v_bytes, 9) % 48, 1);
+end;
+$$;
+
+-- Clasifica las filas del archivo frente a los usuarios del colegio, sin escribir nada.
+-- status: new (se crea), same (ya registrado, igual), diff (ya registrado, con diferencias), error.
+create or replace function app.classify_user_rows(p_institution uuid, p_rows jsonb)
+returns table (line integer, dni text, nombres text, apellidos text, email text, role text, grade_section text,
+               status text, errors text[], changes text[], existing_id uuid, existing jsonb)
+language plpgsql stable set search_path = app, extensions, pg_temp as $$
+#variable_conflict use_column
+begin
+  if jsonb_typeof(p_rows) is distinct from 'array' then
+    perform app.fail('El archivo no tiene filas.');
+  end if;
+  if jsonb_array_length(p_rows) > 1000 then
+    perform app.fail('El archivo admite hasta 1000 filas. Divídelo en partes.');
+  end if;
+
+  return query
+  with r as (
+    select coalesce((x.value ->> 'line')::integer, x.ord::integer + 1) as line,
+           app.text_field(x.value, 'dni') as dni,
+           regexp_replace(app.text_field(x.value, 'nombres'), '\s+', ' ', 'g') as nombres,
+           regexp_replace(app.text_field(x.value, 'apellidos'), '\s+', ' ', 'g') as apellidos,
+           nullif(lower(app.text_field(x.value, 'email')), '') as email,
+           initcap(lower(app.text_field(x.value, 'role'))) as role,
+           regexp_replace(app.text_field(x.value, 'gradeSection'), '\s+', ' ', 'g') as grade_raw,
+           x.ord
+    from jsonb_array_elements(p_rows) with ordinality as x(value, ord)
+  ),
+  d as (
+    select r.*, min(r.line) over (partition by r.dni) as first_line,
+           app.grade_for(r.role, r.grade_raw) as grade_section
+    from r
+  ),
+  e as (
+    select d.*, u.id as uid, u.nombres as u_nombres, u.apellidos as u_apellidos, u.email as u_email,
+           u.role as u_role, u.grade_section as u_grade, u.status as u_status,
+           array_remove(array[
+             case when d.dni !~ '^[0-9]{8}$' then 'El DNI debe tener 8 dígitos.' end,
+             case when d.dni ~ '^[0-9]{8}$' and d.line <> d.first_line
+                  then format('DNI repetido en el archivo (fila %s).', d.first_line) end,
+             case when d.nombres = '' then 'Faltan los nombres.'
+                  when length(d.nombres) > 80 then 'Los nombres admiten hasta 80 caracteres.' end,
+             case when d.apellidos = '' then 'Faltan los apellidos.'
+                  when length(d.apellidos) > 80 then 'Los apellidos admiten hasta 80 caracteres.' end,
+             case when u.role = 'Administrador' then null
+                  when d.role = 'Administrador'
+                    then 'Las cuentas de Administrador se crean una por una desde Usuarios.'
+                  when d.role not in ('Estudiante', 'Docente', 'Orientador')
+                    then 'Rol no válido: usa Estudiante, Docente u Orientador.' end,
+             case when d.email is null and d.role in ('Docente', 'Orientador')
+                    then 'El correo es obligatorio para docentes y orientadores.'
+                  when d.email is not null and d.email !~* '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+                    then 'Correo electrónico no válido.' end,
+             case when length(d.grade_raw) > 20 then 'El grado y sección admite hasta 20 caracteres.' end,
+             case when u.role = 'Administrador'
+                    and (u.nombres, u.apellidos, u.email) is distinct from (d.nombres, d.apellidos, d.email)
+                    then 'Es un Administrador del colegio: sus datos se editan desde Usuarios.' end
+           ], null) as errs
+    from d
+    left join app.users u on u.institution_id = p_institution and u.dni = d.dni
+  )
+  select e.line, e.dni, e.nombres, e.apellidos, e.email, e.role, e.grade_section,
+         case when cardinality(e.errs) > 0 then 'error'
+              when e.uid is null then 'new'
+              when e.u_role = 'Administrador' then 'same'
+              when cardinality(ch.list) = 0 then 'same'
+              else 'diff' end,
+         e.errs,
+         case when cardinality(e.errs) > 0 or e.uid is null or e.u_role = 'Administrador' then '{}'::text[] else ch.list end,
+         e.uid,
+         case when e.uid is null then null else jsonb_build_object(
+           'nombres', e.u_nombres, 'apellidos', e.u_apellidos, 'email', e.u_email,
+           'role', e.u_role, 'gradeSection', e.u_grade, 'status', e.u_status) end
+  from e
+  cross join lateral (select array_remove(array[
+      case when e.u_nombres is distinct from e.nombres then 'nombres' end,
+      case when e.u_apellidos is distinct from e.apellidos then 'apellidos' end,
+      case when e.u_email is distinct from e.email then 'email' end,
+      case when e.u_role is distinct from e.role then 'role' end,
+      case when e.u_grade is distinct from e.grade_section then 'gradeSection' end
+    ], null) as list) ch
+  order by e.ord;
+end;
+$$;
+
+-- Paso 2 del asistente: revisar sin guardar
+create or replace function public.preview_user_import(p_token text, p_rows jsonb, p_file_hash text default '')
+returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_admin app.users := app.session_user(p_token);
+  v_max integer;
+  v_active integer;
+  v_rows jsonb;
+begin
+  perform app.require_writable(v_admin);
+  perform app.require_admin(v_admin);
+  v_max := (app.license_status(v_admin.institution_id) ->> 'maxUsers')::integer;
+  v_active := (select count(*) from app.users where institution_id = v_admin.institution_id and status = 'Activo');
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'line', c.line, 'dni', c.dni, 'nombres', c.nombres, 'apellidos', c.apellidos, 'email', c.email,
+           'role', c.role, 'gradeSection', c.grade_section, 'status', c.status,
+           'errors', to_jsonb(c.errors), 'changes', to_jsonb(c.changes), 'current', c.existing)), '[]'::jsonb)
+  into v_rows
+  from app.classify_user_rows(v_admin.institution_id, p_rows) c;
+
+  return jsonb_build_object(
+    'rows', v_rows,
+    'counts', jsonb_build_object(
+      'new', (select count(*) from jsonb_array_elements(v_rows) x where x ->> 'status' = 'new'),
+      'same', (select count(*) from jsonb_array_elements(v_rows) x where x ->> 'status' = 'same'),
+      'diff', (select count(*) from jsonb_array_elements(v_rows) x where x ->> 'status' = 'diff'),
+      'error', (select count(*) from jsonb_array_elements(v_rows) x where x ->> 'status' = 'error')),
+    'limit', jsonb_build_object('maxUsers', v_max, 'active', v_active,
+                                'available', case when v_max is null then null else greatest(v_max - v_active, 0) end),
+    'previousImports', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'fileName', i.file_name, 'createdAt', i.created_at, 'by', app.full_name(u),
+               'created', i.created_count, 'updated', i.updated_count) order by i.created_at desc)
+      from app.user_imports i join app.users u on u.id = i.created_by
+      where i.institution_id = v_admin.institution_id and i.file_hash = lower(coalesce(p_file_hash, ''))
+    ), '[]'::jsonb));
+end;
+$$;
+
+-- Paso 3: guardar. Se llama por partes (hasta 100 filas) para no exceder el tiempo
+-- de una consulta; cada parte es atómica y repetirla no duplica nada (clave: DNI).
+-- p_update: DNIs con diferencias que el Administrador eligió actualizar.
+create or replace function public.import_users(
+  p_token text, p_rows jsonb, p_update text[] default '{}', p_file jsonb default '{}',
+  p_import_id uuid default null, p_last boolean default true
+) returns jsonb
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+declare
+  v_admin app.users := app.session_user(p_token);
+  v_import app.user_imports;
+  v_max integer;
+  v_new_count integer;
+  r record;
+  v_user app.users;
+  v_password text;
+  v_created jsonb := '[]'::jsonb;
+  v_updated integer := 0;
+  v_skipped integer := 0;
+  v_errors integer := 0;
+begin
+  perform app.require_writable(v_admin);
+  perform app.require_admin(v_admin);
+  if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) > 100 then
+    perform app.fail('Envía las filas en partes de hasta 100.');
+  end if;
+
+  if p_import_id is null then
+    if coalesce(p_file ->> 'hash', '') !~ '^[0-9a-fA-F]{64}$' then
+      perform app.fail('Falta la huella del archivo.');
+    end if;
+    insert into app.user_imports (institution_id, file_name, file_hash, total_rows, created_by)
+    values (v_admin.institution_id, left(app.text_field(p_file, 'name'), 200), lower(p_file ->> 'hash'),
+            greatest(coalesce((p_file ->> 'totalRows')::integer, 0), 0), v_admin.id)
+    returning * into v_import;
+  else
+    select * into v_import from app.user_imports
+    where id = p_import_id and institution_id = v_admin.institution_id and created_by = v_admin.id
+      and finished_at is null
+    for update;
+    if not found then
+      perform app.not_found('Carga no encontrada o ya finalizada.');
+    end if;
+  end if;
+
+  create temp table if not exists import_rows on commit drop as
+    select * from app.classify_user_rows(v_admin.institution_id, '[]'::jsonb) limit 0;
+  truncate import_rows;
+  insert into import_rows select * from app.classify_user_rows(v_admin.institution_id, p_rows);
+
+  -- Límite de usuarios activos del plan, para el bloque completo
+  v_max := (app.license_status(v_admin.institution_id) ->> 'maxUsers')::integer;
+  v_new_count := (select count(*) from import_rows where status = 'new');
+  if v_max is not null and v_new_count > 0
+     and (select count(*) from app.users where institution_id = v_admin.institution_id and status = 'Activo')
+         + v_new_count > v_max then
+    perform app.fail(format(
+      'Tu plan permite hasta %s usuarios activos y esta carga lo supera. Desactiva cuentas que ya no se usan o comunícate con EduResuelve para ampliar el plan.',
+      v_max));
+  end if;
+
+  for r in select * from import_rows loop
+    if r.status = 'new' then
+      v_password := app.random_password();
+      insert into app.users (dni, nombres, apellidos, email, role, grade_section, password_hash,
+                             must_change_password, institution_id)
+      values (r.dni, r.nombres, r.apellidos, r.email, r.role, r.grade_section,
+              extensions.crypt(v_password, extensions.gen_salt('bf')), true, v_admin.institution_id)
+      returning * into v_user;
+      perform app.log(v_admin, 'Creación de usuario', 'Usuarios', v_user.code,
+        format('Creó a %s (%s) con rol %s por carga masiva.', app.full_name(v_user), v_user.dni, v_user.role));
+      v_created := v_created || jsonb_build_object(
+        'line', r.line, 'dni', r.dni, 'fullName', app.full_name(v_user), 'role', v_user.role,
+        'gradeSection', v_user.grade_section, 'password', v_password);
+    elsif r.status = 'diff' and r.dni = any(coalesce(p_update, '{}')) then
+      update app.users set nombres = r.nombres, apellidos = r.apellidos, email = r.email,
+                           role = r.role, grade_section = r.grade_section, updated_at = now()
+      where id = r.existing_id
+      returning * into v_user;
+      if r.role <> (r.existing ->> 'role') then
+        perform app.log(v_admin, 'Cambio de rol', 'Usuarios', v_user.code,
+          format('%s: %s → %s (carga masiva).', app.full_name(v_user), r.existing ->> 'role', r.role));
+        if r.role = 'Estudiante' then
+          update app.incidents set pending_reassignment = true, updated_at = now()
+          where responsible_id = v_user.id and status in ('Asignado', 'En atención');
+        end if;
+      end if;
+      perform app.log(v_admin, 'Actualización de usuario', 'Usuarios', v_user.code,
+        format('Actualizó los datos de %s por carga masiva (%s).', app.full_name(v_user), array_to_string(r.changes, ', ')));
+      v_updated := v_updated + 1;
+    elsif r.status = 'error' then
+      v_errors := v_errors + 1;
+    else
+      v_skipped := v_skipped + 1;
+    end if;
+  end loop;
+
+  update app.user_imports set
+    created_count = created_count + jsonb_array_length(v_created),
+    updated_count = updated_count + v_updated,
+    skipped_count = skipped_count + v_skipped,
+    error_count = error_count + v_errors,
+    finished_at = case when p_last then now() end
+  where id = v_import.id
+  returning * into v_import;
+
+  if p_last then
+    perform app.log(v_admin, 'Carga masiva de usuarios', 'Usuarios', v_import.file_name,
+      format('Archivo «%s» (%s filas): %s nuevos, %s actualizados, %s sin cambios, %s con error.',
+             v_import.file_name, v_import.total_rows, v_import.created_count, v_import.updated_count,
+             v_import.skipped_count, v_import.error_count));
+  end if;
+
+  return jsonb_build_object('importId', v_import.id, 'created', v_created, 'updated', v_updated,
+                            'skipped', v_skipped, 'errors', v_errors);
+end;
+$$;
+
 do $$
 declare
   fn text;
@@ -3218,6 +3502,7 @@ begin
     'resolve_incident', 'close_incident', 'list_assignable_users',
     'evidence_begin', 'evidence_chunk', 'evidence_finish', 'evidence_chunk_get', 'evidence_void',
     'list_users', 'create_user', 'update_user', 'set_user_status', 'reset_user_password',
+    'preview_user_import', 'import_users',
     'list_audit', 'list_notifications', 'mark_notifications_read',
     'get_acta', 'verify_acta', 'submit_survey', 'log_perf', 'perf_stats', 'quality_stats', 'report_incidents',
     'register_formal', 'update_case', 'acknowledge_director', 'case_save', 'case_remove', 'case_suggestions',

@@ -592,3 +592,36 @@ $$;
 drop trigger if exists audit_logs_institution_fill on app.audit_logs;
 create trigger audit_logs_institution_fill before insert on app.audit_logs
   for each row execute function app.audit_institution_fill();
+
+-- =====================================================================
+-- Usuarios: correo opcional para estudiantes, grado y sección, y
+-- carga masiva desde CSV con historial (para no repetir cargas)
+-- =====================================================================
+alter table app.users alter column email drop not null;
+alter table app.users drop constraint if exists users_email_required_check;
+alter table app.users add constraint users_email_required_check
+  check (email is not null or role = 'Estudiante');
+
+alter table app.users add column if not exists grade_section text;
+alter table app.users drop constraint if exists users_grade_section_check;
+alter table app.users add constraint users_grade_section_check
+  check (grade_section is null or (role = 'Estudiante' and length(trim(grade_section)) between 1 and 20));
+
+create table if not exists app.user_imports (
+  id             uuid primary key default gen_random_uuid(),
+  institution_id uuid not null references app.institutions (id) on delete cascade,
+  file_name      text not null default '' check (length(file_name) <= 200),
+  -- Huella SHA-256 del archivo: avisa si se vuelve a subir el mismo
+  file_hash      text not null check (file_hash ~ '^[0-9a-f]{64}$'),
+  total_rows     integer not null default 0,
+  created_count  integer not null default 0,
+  updated_count  integer not null default 0,
+  skipped_count  integer not null default 0,
+  error_count    integer not null default 0,
+  created_by     uuid not null references app.users (id),
+  created_at     timestamptz not null default now(),
+  finished_at    timestamptz
+);
+create index if not exists user_imports_institution_idx on app.user_imports (institution_id, created_at desc);
+create index if not exists user_imports_hash_idx on app.user_imports (institution_id, file_hash);
+alter table app.user_imports enable row level security;

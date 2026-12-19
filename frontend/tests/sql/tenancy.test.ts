@@ -341,6 +341,23 @@ describe('Multi-colegio: aislamiento y licencias', () => {
       'P0001', 'hasta 3')
   })
 
+  it('CP-TEN-15: la carga masiva solo compara y crea dentro del colegio de quien la hace', async () => {
+    // Camila (DNI del colegio A) es nueva para el colegio B; su cuenta en A no se toca
+    const rows = [{ line: 2, dni: DNI.camila, nombres: 'Camila', apellidos: 'En B', email: 'cb@example.com', role: 'Docente', gradeSection: '' }]
+    const preview = await t.rpc('preview_user_import', { p_token: adminB, p_rows: rows })
+    expect(preview.rows[0]).toMatchObject({ status: 'new', current: null })
+    const result = await t.rpc('import_users', { p_token: adminB, p_rows: rows, p_update: [DNI.camila],
+      p_file: { name: 'b.csv', hash: 'c'.repeat(64), totalRows: 1 } })
+    expect(result.created).toHaveLength(1)
+    const { rows: inA } = await t.db.query<{ apellidos: string }>('select apellidos from app.users where id = $1', [USER_ID.camila])
+    expect(inA[0].apellidos).not.toBe('En B')
+    // Una carga de B no se puede continuar desde A, ni se avisa en A de los archivos de B
+    await t.expectError(t.rpc('import_users', { p_token: adminA, p_rows: [], p_import_id: result.importId }), 'PT404')
+    const fromA = await t.rpc('preview_user_import', { p_token: adminA, p_rows: rows, p_file_hash: 'c'.repeat(64) })
+    expect(fromA.previousImports).toEqual([])
+    expect(fromA.rows[0].status).toBe('diff')
+  })
+
   it('CP-TEN-13: toda RPC pública está cubierta por estas pruebas o es pública a propósito', async () => {
     const { rows } = await t.db.query<{ name: string }>(
       `select distinct p.proname as name from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -355,6 +372,7 @@ describe('Multi-colegio: aislamiento y licencias', () => {
       'evidence_begin', 'evidence_chunk', 'evidence_finish', 'evidence_chunk_get', 'evidence_void',
       // usuarios y auditoría
       'list_users', 'create_user', 'update_user', 'set_user_status', 'reset_user_password', 'list_audit',
+      'preview_user_import', 'import_users',
       // notificaciones (por usuario)
       'list_notifications', 'mark_notifications_read',
       // actas, encuestas, indicadores

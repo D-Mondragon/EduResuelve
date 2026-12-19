@@ -31,6 +31,7 @@ const IncidentCasePage = lazy(() => import('../pages/IncidentCasePage'))
 const SettingsPage = lazy(() => import('../pages/SettingsPage'))
 const PlatformPage = lazy(() => import('../pages/PlatformPage'))
 const QualityPage = lazy(() => import('../pages/QualityPage'))
+const UserImportPage = lazy(() => import('../pages/UserImportPage'))
 
 function Deferred({ children }: { children: ReactNode }) {
   const { pathname } = useLocation()
@@ -135,6 +136,16 @@ export function AppRoutes() {
               </RequireRole>
             }
             path="/usuarios"
+          />
+          <Route
+            element={
+              <RequireRole roles={['Administrador']}>
+                <Deferred>
+                  <UserImportPage />
+                </Deferred>
+              </RequireRole>
+            }
+            path="/usuarios/carga"
           />
           <Route
             element={

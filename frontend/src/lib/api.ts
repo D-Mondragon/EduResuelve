@@ -22,7 +22,16 @@ import type {
   NewInstitutionData,
   PlatformInstitution,
 } from '../types/institution'
-import type { ManagedUser, User, UserFormData, UserRef, UserStatus } from '../types/user'
+import type {
+  ImportPreview,
+  ImportResult,
+  ManagedUser,
+  User,
+  UserFormData,
+  UserRef,
+  UserStatus,
+} from '../types/user'
+import type { ImportRow } from './userImport'
 import { currentDevice, pageLoadMs, PerfBuffer, type PerfSample } from './perf'
 
 const TOKEN_KEY = 'eduresuelve.session'
@@ -244,6 +253,22 @@ export const api = {
   listUsers: () => authed<ManagedUser[]>('list_users'),
   createUser: (data: UserFormData) => authed<User>('create_user', { p_data: data }),
   updateUser: (id: string, data: UserFormData) => authed<User>('update_user', { p_id: id, p_data: data }),
+  previewUserImport: (rows: ImportRow[], fileHash: string) =>
+    authed<ImportPreview>('preview_user_import', { p_rows: rows, p_file_hash: fileHash }),
+  importUsers: (args: {
+    rows: ImportRow[]
+    update: string[]
+    file?: { name: string; hash: string; totalRows: number }
+    importId?: string
+    last: boolean
+  }) =>
+    authed<ImportResult>('import_users', {
+      p_rows: args.rows,
+      p_update: args.update,
+      p_file: args.file ?? {},
+      p_import_id: args.importId ?? null,
+      p_last: args.last,
+    }),
   setUserStatus: (id: string, status: UserStatus) =>
     authed<User & { pendingReassignments: number }>('set_user_status', { p_id: id, p_status: status }),
   resetPassword: (id: string, password: string) =>

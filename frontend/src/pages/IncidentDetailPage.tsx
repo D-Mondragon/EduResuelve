@@ -313,7 +313,7 @@ function IncidentDetailPage() {
                 <>
                   {incident.responsible.fullName}
                   <span className="block text-xs text-muted">
-                    {incident.responsible.role} · {incident.responsible.email}
+                    {[incident.responsible.role, incident.responsible.email].filter(Boolean).join(' · ')}
                   </span>
                 </>
               ) : (

@@ -12,13 +12,14 @@ import {
   UserCheck,
   UserPlus,
   Users,
+  Upload,
   UserX,
 } from 'lucide-react'
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import { useCurrentUser } from '../auth/authContext'
 import { useToast } from '../components/toast/toastContext'
 import { RoleBadge, UserStatusBadge } from '../components/ui/Badge'
-import { Button } from '../components/ui/Button'
+import { Button, ButtonLink } from '../components/ui/Button'
 import { Alert, EmptyState, ErrorState, LoadingState, PageHeader, StatCard } from '../components/ui/Feedback'
 import { controlClass, Field, Input, Select } from '../components/ui/Field'
 import { Modal } from '../components/ui/Modal'
@@ -77,8 +78,23 @@ function UserFormModal({ user, onClose, onSaved }: { user: ManagedUser | null; o
   const editing = user !== null
   const [values, setValues] = useState<UserFormData>(() =>
     user
-      ? { dni: user.dni, nombres: user.nombres, apellidos: user.apellidos, email: user.email, role: user.role }
-      : { dni: '', nombres: '', apellidos: '', email: '', role: 'Estudiante', password: generateTemporaryPassword() },
+      ? {
+          dni: user.dni,
+          nombres: user.nombres,
+          apellidos: user.apellidos,
+          email: user.email ?? '',
+          role: user.role,
+          gradeSection: user.gradeSection ?? '',
+        }
+      : {
+          dni: '',
+          nombres: '',
+          apellidos: '',
+          email: '',
+          role: 'Estudiante',
+          gradeSection: '',
+          password: generateTemporaryPassword(),
+        },
   )
   const [errors, setErrors] = useState<Partial<Record<keyof UserFormData, string>>>({})
   const [formError, setFormError] = useState('')
@@ -95,7 +111,8 @@ function UserFormModal({ user, onClose, onSaved }: { user: ManagedUser | null; o
     if (!isValidDni(values.dni)) next.dni = 'El DNI debe tener 8 dígitos.'
     if (!values.nombres.trim()) next.nombres = 'Ingresa los nombres.'
     if (!values.apellidos.trim()) next.apellidos = 'Ingresa los apellidos.'
-    if (!isValidEmail(values.email)) next.email = 'Ingresa un correo válido.'
+    const isStudent = values.role === 'Estudiante'
+    if (values.email.trim() ? !isValidEmail(values.email) : !isStudent) next.email = 'Ingresa un correo válido.'
     if (!editing && !isValidPassword(values.password ?? '')) next.password = 'La contraseña no cumple los requisitos.'
     setErrors(next)
     setFormError('')
@@ -165,9 +182,26 @@ function UserFormModal({ user, onClose, onSaved }: { user: ManagedUser | null; o
         <Field error={errors.apellidos} id="user-apellidos" label="Apellidos" required>
           <Input autoComplete="off" maxLength={80} onChange={(e) => update('apellidos', e.target.value)} value={values.apellidos} />
         </Field>
-        <Field className="sm:col-span-2" error={errors.email} id="user-email" label="Correo electrónico" required>
+        <Field
+          className={values.role === 'Estudiante' ? undefined : 'sm:col-span-2'}
+          error={errors.email}
+          hint={values.role === 'Estudiante' ? 'Opcional para estudiantes.' : undefined}
+          id="user-email"
+          label="Correo electrónico"
+          required={values.role !== 'Estudiante'}
+        >
           <Input autoComplete="off" onChange={(e) => update('email', e.target.value)} type="email" value={values.email} />
         </Field>
+        {values.role === 'Estudiante' && (
+          <Field error={errors.gradeSection} hint="Por ejemplo: 3.° B" id="user-grade" label="Grado y sección">
+            <Input
+              autoComplete="off"
+              maxLength={20}
+              onChange={(e) => update('gradeSection', e.target.value)}
+              value={values.gradeSection}
+            />
+          </Field>
+        )}
         {!editing && (
           <div className="sm:col-span-2">
             <PasswordField error={errors.password} onChange={(value) => update('password', value)} value={values.password ?? ''} />
@@ -364,18 +398,28 @@ function UsersPage() {
   const [search, setSearch] = useState('')
   const [role, setRole] = useState<UserRole | ''>('')
   const [status, setStatus] = useState<'Activo' | 'Inactivo' | ''>('')
+  const [grade, setGrade] = useState('')
   const [dialog, setDialog] = useState<Dialog>(null)
 
   const users = useMemo(() => data ?? [], [data])
+  const grades = useMemo(
+    () =>
+      [...new Set(users.map((u) => u.gradeSection).filter((g): g is string => Boolean(g)))].sort((a, b) =>
+        a.localeCompare(b, 'es', { numeric: true }),
+      ),
+    [users],
+  )
   const filtered = useMemo(() => {
     const term = search.trim().toLocaleLowerCase('es')
     return users.filter(
       (user) =>
-        (!term || [user.fullName, user.email, user.dni].some((v) => v.toLocaleLowerCase('es').includes(term))) &&
+        (!term ||
+          [user.fullName, user.email, user.dni, user.gradeSection].some((v) => v?.toLocaleLowerCase('es').includes(term))) &&
         (!role || user.role === role) &&
+        (!grade || user.gradeSection === grade) &&
         (!status || user.status === status),
     )
-  }, [users, search, role, status])
+  }, [users, search, role, status, grade])
   const pager = usePagination(filtered.length)
   const pageUsers = filtered.slice(pager.info.start, pager.info.end)
 
@@ -394,9 +438,14 @@ function UsersPage() {
     <div className="space-y-6">
       <PageHeader
         actions={
-          <Button icon={UserPlus} onClick={() => setDialog({ kind: 'form', user: null })}>
-            Nuevo usuario
-          </Button>
+          <>
+            <ButtonLink icon={Upload} to="/usuarios/carga" variant="secondary">
+              Carga masiva
+            </ButtonLink>
+            <Button icon={UserPlus} onClick={() => setDialog({ kind: 'form', user: null })}>
+              Nuevo usuario
+            </Button>
+          </>
         }
         description="Crea cuentas, asigna roles y controla el acceso."
         icon={Users}
@@ -433,7 +482,7 @@ function UsersPage() {
 
           <section
             aria-label="Buscar y filtrar usuarios"
-            className="grid grid-cols-1 gap-3 rounded-xl border border-line bg-surface p-4 shadow-sm sm:grid-cols-2 lg:grid-cols-[minmax(14rem,1.6fr)_repeat(2,minmax(9rem,1fr))]"
+            className="grid grid-cols-1 gap-3 rounded-xl border border-line bg-surface p-4 shadow-sm sm:grid-cols-2 lg:grid-cols-[minmax(14rem,1.6fr)_repeat(3,minmax(9rem,1fr))]"
           >
             <div className="sm:col-span-2 lg:col-span-1">
               <label className="mb-1.5 block text-xs font-medium text-muted" htmlFor="user-search">
@@ -445,7 +494,7 @@ function UsersPage() {
                   className={cn(controlClass, 'pl-9')}
                   id="user-search"
                   onChange={(e) => filterWith(setSearch)(e.target.value)}
-                  placeholder="Nombre, correo o DNI…"
+                  placeholder="Nombre, correo, DNI o grado…"
                   type="search"
                   value={search}
                 />
@@ -475,6 +524,17 @@ function UsersPage() {
                 <option value="">Todos</option>
                 <option>Activo</option>
                 <option>Inactivo</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-muted" htmlFor="user-grade-filter">
+                Grado y sección
+              </label>
+              <select className={controlClass} id="user-grade-filter" onChange={(e) => filterWith(setGrade)(e.target.value)} value={grade}>
+                <option value="">Todos</option>
+                {grades.map((value) => (
+                  <option key={value}>{value}</option>
+                ))}
               </select>
             </div>
           </section>
@@ -513,7 +573,9 @@ function UsersPage() {
                                 {user.fullName}
                                 {user.id === me.id && <span className="ml-1 text-xs font-normal text-muted">(tú)</span>}
                               </p>
-                              <p className="truncate text-xs text-muted">{user.email}</p>
+                              <p className="truncate text-xs text-muted">
+                                {[user.email, user.gradeSection].filter(Boolean).join(' · ') || 'Sin correo'}
+                              </p>
                             </div>
                           </div>
                         </td>
@@ -553,7 +615,9 @@ function UsersPage() {
                           {user.fullName}
                           {user.id === me.id && <span className="ml-1 text-xs font-normal text-muted">(tú)</span>}
                         </p>
-                        <p className="truncate text-sm text-muted">{user.email}</p>
+                        <p className="truncate text-sm text-muted">
+                          {[user.email, user.gradeSection].filter(Boolean).join(' · ') || 'Sin correo'}
+                        </p>
                         <div className="mt-2 flex flex-wrap gap-2">
                           <RoleBadge role={user.role} />
                           <UserStatusBadge status={user.status} />

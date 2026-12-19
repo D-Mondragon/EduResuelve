@@ -42,6 +42,7 @@ const adminPages: Array<[string, string]> = [
   ['Acta de resolución', '/incidencias/ER-2026-0004/acta/ACT-2026-0004-02'],
   ['Reportes', '/reportes'],
   ['Usuarios', '/usuarios'],
+  ['Carga masiva de usuarios', '/usuarios/carga'],
   ['Auditoría', '/auditoria'],
   ['Página no encontrada', '/no-existe'],
 ]

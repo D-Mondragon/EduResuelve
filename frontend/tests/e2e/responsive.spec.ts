@@ -26,6 +26,7 @@ test.describe('Diseño responsive (móvil)', () => {
       '/incidencias/ER-2026-0005/cierre',
       '/incidencias/ER-2026-0003/convivencia',
       '/usuarios',
+      '/usuarios/carga',
       '/reportes',
       '/auditoria',
     ]) {
