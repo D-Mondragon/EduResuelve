@@ -96,7 +96,7 @@ describe('Multi-colegio: aislamiento y licencias', () => {
     await notFound(t.rpc('add_observation', { p_token: adminA, p_code: b.code, p_observation: 'Intromisión' }))
     await notFound(t.rpc('register_formal', { p_token: adminA, p_code: b.code, p_data: formalData }))
     await notFound(t.rpc('evidence_begin', {
-      p_token: adminA, p_code: b.code, p_meta: { fileName: 'x.png', mimeType: 'image/png', size: 10, chunks: 1 } }))
+      p_token: adminA, p_code: b.code, p_meta: { fileName: 'x.png', mimeType: 'image/png', sizeBytes: 10, sha256: 'a'.repeat(64) } }))
     await notFound(t.rpc('case_save', { p_token: adminA, p_code: b.code, p_kind: 'participant', p_data: {} }))
     await notFound(t.rpc('case_remove', { p_token: adminA, p_code: b.code, p_kind: 'meeting', p_id: 1, p_reason: 'x' }))
     await notFound(t.rpc('acknowledge_director', { p_token: adminA, p_code: b.code }))
@@ -108,9 +108,7 @@ describe('Multi-colegio: aislamiento y licencias', () => {
     const { rows } = await t.db.query<{ id: number }>(
       `insert into app.evidences (incident_code, file_name, mime_type, size_bytes, evidence_type, description, uploaded_by, status)
        values ('ER-2026-0001', 'foto.png', 'image/png', 68, 'Imagen', 'Foto', $1, 'Activa') returning id`, [USER_ID.greta])
-    await t.db.query(`insert into app.evidence_chunks (evidence_id, idx, data, byte_length) values ($1, 0, $2, 68)`,
-      [rows[0].id, PNG_BASE64])
-    await notFound(t.rpc('evidence_chunk_get', { p_token: adminB, p_id: rows[0].id, p_idx: 0 }))
+    await notFound(t.rpc('evidence_download_target', { p_token: adminB, p_id: rows[0].id }))
     await notFound(t.rpc('evidence_void', { p_token: adminB, p_id: rows[0].id, p_reason: 'x' }))
   })
 
@@ -369,7 +367,9 @@ describe('Multi-colegio: aislamiento y licencias', () => {
       // incidencias (can_view / get_incident_for filtran por colegio)
       'list_incidents', 'get_incident', 'create_incident', 'update_incident', 'transition_incident',
       'reassign_incident', 'add_observation', 'resolve_incident', 'close_incident', 'list_assignable_users',
-      'evidence_begin', 'evidence_chunk', 'evidence_finish', 'evidence_chunk_get', 'evidence_void',
+      'evidence_begin', 'evidence_upload_target', 'evidence_download_target', 'evidence_void',
+      // servicio de almacenamiento (Worker): exigen la clave del servicio, no una sesión
+      'evidence_store_finish', 'evidence_store_discard',
       // usuarios y auditoría
       'list_users', 'create_user', 'update_user', 'set_user_status', 'reset_user_password', 'list_audit',
       'preview_user_import', 'import_users',

@@ -110,7 +110,7 @@ create table if not exists app.closures (
 );
 
 -- ---------------------------------------------------------------------
--- Evidencias (archivo guardado en partes base64 dentro de la BD)
+-- Evidencias (el archivo se guarda en Cloudflare R2; ver el final de este archivo)
 -- ---------------------------------------------------------------------
 create table if not exists app.evidences (
   id                  bigserial primary key,
@@ -133,13 +133,6 @@ create table if not exists app.evidences (
 );
 create index if not exists evidences_incident_idx on app.evidences (incident_code);
 
-create table if not exists app.evidence_chunks (
-  evidence_id bigint not null references app.evidences (id) on delete cascade,
-  idx         integer not null check (idx >= 0),
-  data        text not null,
-  byte_length integer not null,
-  primary key (evidence_id, idx)
-);
 
 -- ---------------------------------------------------------------------
 -- Notificaciones (campanita)
@@ -390,7 +383,6 @@ alter table app.follow_ups enable row level security;
 alter table app.resolutions enable row level security;
 alter table app.closures enable row level security;
 alter table app.evidences enable row level security;
-alter table app.evidence_chunks enable row level security;
 alter table app.notifications enable row level security;
 alter table app.audit_logs enable row level security;
 alter table app.actas enable row level security;
@@ -625,3 +617,26 @@ create table if not exists app.user_imports (
 create index if not exists user_imports_institution_idx on app.user_imports (institution_id, created_at desc);
 create index if not exists user_imports_hash_idx on app.user_imports (institution_id, file_hash);
 alter table app.user_imports enable row level security;
+
+-- =====================================================================
+-- Evidencias en Cloudflare R2 (bucket privado). La base de datos guarda solo los datos
+-- del archivo, su ruta en el bucket y su huella SHA-256; el archivo lo guarda y entrega el Worker
+-- (frontend/worker) después de que estas funciones autorizan la sesión.
+-- =====================================================================
+alter table app.evidences add column if not exists storage_key text;
+alter table app.evidences add column if not exists sha256 text;
+alter table app.evidences drop constraint if exists evidences_sha256_check;
+alter table app.evidences add constraint evidences_sha256_check check (sha256 is null or sha256 ~ '^[0-9a-f]{64}$');
+create unique index if not exists evidences_storage_key_idx on app.evidences (storage_key);
+
+-- El almacenamiento en partes base64 dentro de la base de datos queda retirado
+drop table if exists app.evidence_chunks;
+
+-- Claves de los servicios internos (el Worker de evidencias). Solo se guarda la huella SHA-256:
+-- la clave real vive como secreto del Worker (wrangler secret put STORAGE_SECRET).
+create table if not exists app.service_secrets (
+  name        text primary key check (name in ('storage')),
+  secret_hash text not null check (secret_hash ~ '^[0-9a-f]{64}$'),
+  created_at  timestamptz not null default now()
+);
+alter table app.service_secrets enable row level security;

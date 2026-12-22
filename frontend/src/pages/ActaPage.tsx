@@ -506,6 +506,11 @@ function ActaDocument({
                       {full && evidence.description && (
                         <span className="block text-xs text-slate-500 no-underline">{evidence.description}</span>
                       )}
+                      {full && evidence.sha256 && (
+                        <span className="block font-mono text-[10px] break-all text-slate-500" title={evidence.sha256}>
+                          SHA-256: {evidence.sha256.slice(0, 16)}…
+                        </span>
+                      )}
                       {full && evidence.sizeBytes ? (
                         <span className="block text-xs text-slate-500">{formatBytes(evidence.sizeBytes)}</span>
                       ) : null}

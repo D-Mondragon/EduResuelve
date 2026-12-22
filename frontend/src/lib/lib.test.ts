@@ -8,7 +8,8 @@ import { qrPath } from './qr'
 import { byCategory, byLocation, byMonth, byResponsible, median, monthLabel, paginate, pct, pending, safeReturnPath, summarize, unassignedOpen } from './reports'
 import type { ReportRow } from '../types/report'
 import { PERF_MAX_PER_SEND, PERF_MAX_QUEUE, PerfBuffer } from './perf'
-import { base64ToBytes, bytesToBase64, detectMime, MAX_FILE_BYTES, prepareFile, splitIntoChunks } from './files'
+import { sha256Hex } from './evidenceStorage'
+import { detectMime, MAX_FILE_BYTES, prepareFile } from './files'
 import { formatBytes, formatDate, formatDateTime, todayInLima } from './format'
 import { canManageUsers, canViewAudit, isManager, nextStep } from './permissions'
 import {
@@ -103,13 +104,9 @@ describe('Archivos y compresión', () => {
     expect((await prepareFile(fakeFile('a.pdf', 'application/pdf', 0))).ok).toBe(false)
   })
 
-  it('CP-UI-12: divide en partes base64 y se reconstruye sin pérdidas', async () => {
-    const bytes = new Uint8Array(1000).map((_, i) => i % 256)
-    const chunks = await splitIntoChunks(new Blob([bytes]), 300)
-    expect(chunks).toHaveLength(4)
-    const rebuilt = chunks.flatMap((chunk) => Array.from(base64ToBytes(chunk)))
-    expect(rebuilt).toEqual(Array.from(bytes))
-    expect(bytesToBase64(new Uint8Array([104, 111, 108, 97]))).toBe('aG9sYQ==')
+  it('CP-UI-12: calcula la huella SHA-256 que R2 verifica al guardar el archivo', async () => {
+    const bytes = new TextEncoder().encode('hola')
+    expect(await sha256Hex(bytes.buffer as ArrayBuffer)).toBe('b221d9dbb083a7f33428d7c2a3c3198ae925614d70210e28716ccaa7cd4ddb79')
   })
 })
 

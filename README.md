@@ -26,7 +26,7 @@ violencia escolar y SíseVe), Ley 29719 y Ley 29733 (protección de datos person
 |---|---|
 | Interfaz | React 19, Vite, TypeScript, Tailwind CSS v4, React Router |
 | Datos y lógica | Supabase (PostgreSQL): esquema privado `app` y funciones RPC que validan sesión, rol y reglas de negocio |
-| Despliegue | Vercel (carpeta `frontend`) |
+| Despliegue | Cloudflare Workers (carpeta `frontend`) · evidencias en Cloudflare R2 |
 | Pruebas | Vitest (reglas SQL sobre PGlite e interfaz), Playwright (end-to-end, escritorio y móvil, accesibilidad con axe) |
 
 ```
@@ -54,7 +54,7 @@ npm run dev:demo      # igual, más 40 incidencias simuladas (12 de convivencia)
 Usuarios demo (contraseña `EduResuelve2026`): `70000007` Administrador · `70000005` Orientador ·
 `70000003` Docente · `70000001` Estudiante.
 
-## Instalación en Supabase y Vercel
+## Instalación en Supabase y Cloudflare
 
 1. **Supabase:** crea un proyecto y, en el *SQL Editor*, ejecuta en orden `supabase/01_schema.sql`,
    `02_functions.sql` y `03_seed.sql` (opcional: `04_demo_ampliado.sql`, datos simulados). Para reinstalar desde
@@ -64,12 +64,30 @@ Usuarios demo (contraseña `EduResuelve2026`): `70000007` Administrador · `7000
    VITE_SUPABASE_URL=https://<proyecto>.supabase.co
    VITE_SUPABASE_ANON_KEY=<clave publishable / anon>
    ```
-   ⚠️ Nunca uses la clave `secret` o `service_role` en el frontend ni en Vercel.
-3. **Vercel:** importa el repositorio con *Root Directory* `frontend`, define las dos variables anteriores y
-   despliega. Cada push a `main` vuelve a desplegar.
+   ⚠️ Nunca uses la clave `secret` o `service_role` en el frontend ni en Cloudflare.
+3. **Cloudflare Workers:** conecta el repositorio en Workers Builds con raíz `frontend`, comando de build
+   `npm run build:cloudflare` y deploy `npx wrangler deploy` (configuración en `frontend/wrangler.jsonc`); define las
+   dos variables anteriores para el build. Cada push a `main` vuelve a desplegar.
 
-No se usan Supabase Auth ni Storage: el inicio de sesión (DNI + contraseña con bcrypt, bloqueo tras 5 intentos)
-y las evidencias se gestionan con funciones propias de la base de datos.
+No se usa Supabase Auth: el inicio de sesión (DNI + contraseña con bcrypt, bloqueo tras 5 intentos) se gestiona
+con funciones propias de la base de datos.
+
+### Evidencias (Cloudflare R2)
+
+Los archivos se guardan en el bucket privado `eduresuelve-evidencias` de Cloudflare R2; la base de datos guarda sus
+datos, su ruta (`<colegio>/<incidencia>/<id>-<aleatorio>`) y su huella SHA-256. El Worker (`frontend/worker/`)
+atiende `/api/evidencias/:id`: antes de subir o entregar un archivo pregunta a la base de datos si la sesión tiene
+permiso, revisa la firma real del archivo, y R2 rechaza cualquier archivo cuyo contenido no coincida con la huella.
+Solo el Worker puede confirmar una subida (clave del servicio `STORAGE_SECRET`, cuya huella está en
+`app.service_secrets`).
+
+Puesta en marcha (una vez): `npx wrangler r2 bucket create eduresuelve-evidencias`, luego
+`npx wrangler secret put STORAGE_SECRET` con una clave aleatoria larga, y registrar su huella:
+`insert into app.service_secrets (name, secret_hash) values ('storage', encode(extensions.digest('<clave>', 'sha256'), 'hex'))`.
+
+**Sin conexión:** si no hay señal al subir una evidencia, se guarda cifrada (AES-GCM, clave no extraíble) en el
+almacenamiento privado del navegador y se sube sola al volver la conexión. Se borra al subirse, al cerrar sesión
+(con aviso) o a las 72 horas; máximo 10 archivos o 50 MB por dispositivo.
 
 ## Roles y permisos
 

@@ -3,14 +3,19 @@ import { useState } from 'react'
 import { Link } from 'react-router'
 import { useAuth, useCurrentUser } from '../auth/authContext'
 import { useDismiss } from '../hooks/useDismiss'
+import { usePendingEvidences } from '../hooks/usePendingEvidences'
 import { initials } from '../lib/validation'
 import { ThemeToggle } from './ThemeToggle'
+import { Button } from './ui/Button'
+import { Modal } from './ui/Modal'
 
 export function UserMenu() {
   const user = useCurrentUser()
   const { logout } = useAuth()
   const [open, setOpen] = useState(false)
+  const [confirmLogout, setConfirmLogout] = useState(false)
   const ref = useDismiss<HTMLDivElement>(open, () => setOpen(false))
+  const { items: pending } = usePendingEvidences(user.id)
 
   return (
     <div className="relative" ref={ref}>
@@ -56,7 +61,9 @@ export function UserMenu() {
               className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-400/10"
               onClick={() => {
                 setOpen(false)
-                void logout()
+                // Si hay evidencias guardadas sin conexión, se avisa antes de borrarlas
+                if (pending.length > 0) setConfirmLogout(true)
+                else void logout()
               }}
               type="button"
             >
@@ -66,6 +73,35 @@ export function UserMenu() {
           </div>
         </div>
       )}
+
+      <Modal
+        description="Están guardadas solo en este dispositivo y todavía no llegan al servidor."
+        footer={
+          <>
+            <Button onClick={() => setConfirmLogout(false)} variant="secondary">
+              Quedarme y subirlas
+            </Button>
+            <Button
+              icon={LogOut}
+              onClick={() => {
+                setConfirmLogout(false)
+                void logout()
+              }}
+              variant="danger"
+            >
+              Cerrar sesión y borrarlas
+            </Button>
+          </>
+        }
+        onClose={() => setConfirmLogout(false)}
+        open={confirmLogout}
+        title={pending.length === 1 ? 'Tienes 1 evidencia sin subir' : `Tienes ${pending.length} evidencias sin subir`}
+      >
+        <p className="text-sm leading-6 text-ink-2">
+          Por seguridad, al cerrar sesión se borran de este dispositivo. Si las necesitas, quédate y súbelas cuando tengas
+          conexión, o vuelve a adjuntarlas después.
+        </p>
+      </Modal>
     </div>
   )
 }

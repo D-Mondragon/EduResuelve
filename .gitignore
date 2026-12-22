@@ -43,6 +43,7 @@ Thumbs.db
 *.key
 # Base local de desarrollo (PGlite)
 .local-db/
+.local-db-evidencias/
 
 # Playwright
 test-results/

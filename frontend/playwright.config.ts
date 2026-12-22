@@ -59,6 +59,8 @@ export default defineConfig({
       env: {
         VITE_SUPABASE_URL: `http://localhost:${API_PORT}`,
         VITE_SUPABASE_ANON_KEY: 'e2e-key',
+        // Servicio de evidencias (en producción lo atiende el Worker en el mismo origen)
+        VITE_STORAGE_URL: `http://localhost:${API_PORT}`,
       },
       url: `http://localhost:${WEB_PORT}`,
       reuseExistingServer: false,

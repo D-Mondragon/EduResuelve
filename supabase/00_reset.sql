@@ -17,6 +17,8 @@ begin
       'transition_incident', 'reassign_incident', 'add_observation',
       'resolve_incident', 'close_incident', 'list_assignable_users',
       'evidence_begin', 'evidence_chunk', 'evidence_finish', 'evidence_chunk_get', 'evidence_void',
+      'evidence_upload_target', 'evidence_store_finish', 'evidence_store_discard', 'evidence_download_target',
+      'preview_user_import', 'import_users', 'platform_list_admins', 'platform_create_admin', 'platform_reset_admin_password',
       'list_users', 'create_user', 'update_user', 'set_user_status', 'reset_user_password',
       'list_audit', 'list_notifications', 'mark_notifications_read',
       'get_acta', 'verify_acta', 'submit_survey', 'log_perf', 'perf_stats', 'quality_stats', 'report_incidents',

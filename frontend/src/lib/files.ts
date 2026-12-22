@@ -1,7 +1,5 @@
 export const MAX_FILE_BYTES = 10 * 1024 * 1024
 export const MAX_EVIDENCES = 10
-/** Bytes por parte antes de base64 (≈ 512 KB codificados). */
-export const CHUNK_BYTES = 384 * 1024
 
 export const allowedMimeTypes = {
   'application/pdf': 'PDF',
@@ -112,31 +110,6 @@ export async function compressImage(file: File): Promise<Blob | null> {
   }
   bitmap.close()
   return best
-}
-
-export function bytesToBase64(bytes: Uint8Array): string {
-  let binary = ''
-  const step = 0x8000
-  for (let i = 0; i < bytes.length; i += step) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + step))
-  }
-  return btoa(binary)
-}
-
-export function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes
-}
-
-export async function splitIntoChunks(blob: Blob, chunkBytes = CHUNK_BYTES): Promise<string[]> {
-  const bytes = new Uint8Array(await blob.arrayBuffer())
-  const chunks: string[] = []
-  for (let offset = 0; offset < bytes.length; offset += chunkBytes) {
-    chunks.push(bytesToBase64(bytes.subarray(offset, offset + chunkBytes)))
-  }
-  return chunks
 }
 
 export function saveBlob(blob: Blob, fileName: string) {

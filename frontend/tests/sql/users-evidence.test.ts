@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { DNI, PNG_BASE64, setupDb, USER_ID, type TestDb } from './helpers'
 
@@ -99,48 +100,81 @@ describe('Gestión de usuarios (solo Administrador)', () => {
   })
 })
 
-describe('Evidencias', () => {
+describe('Evidencias (archivo en Cloudflare R2; la base de datos autoriza y registra)', () => {
   let t: TestDb
   let admin: string
+  const SECRET = 'clave-del-servicio-de-pruebas-0123456789abcdef'
+  const PNG = Buffer.from(PNG_BASE64, 'base64')
+  const PNG_SHA = createHash('sha256').update(PNG).digest('hex')
 
   beforeEach(async () => {
     t = await setupDb()
     admin = await t.login('greta')
+    await t.db.query(`insert into app.service_secrets (name, secret_hash) values ('storage', encode(extensions.digest($1, 'sha256'), 'hex'))`, [SECRET])
   })
 
   const meta = {
-    fileName: 'foto.png', mimeType: 'image/png', sizeBytes: 70, originalSizeBytes: 70,
-    compressed: false, evidenceType: 'Imagen', description: 'Foto del aula',
+    fileName: 'foto.png', mimeType: 'image/png', sizeBytes: PNG.length, originalSizeBytes: PNG.length,
+    compressed: false, evidenceType: 'Imagen', description: 'Foto del aula', sha256: PNG_SHA,
   }
 
-  async function upload(token: string, code: string, data = PNG_BASE64, m = meta) {
+  /** Lo que hace el Worker: pide permiso con la sesión y confirma con la clave del servicio. */
+  async function upload(token: string, code: string, m = meta) {
     const { id } = await t.rpc('evidence_begin', { p_token: token, p_code: code, p_meta: m })
-    await t.rpc('evidence_chunk', { p_token: token, p_id: id, p_idx: 0, p_data: data })
-    return { id: id as number, finish: () => t.rpc('evidence_finish', { p_token: token, p_id: id }) }
+    const target = await t.rpc('evidence_upload_target', { p_token: token, p_id: id })
+    return {
+      id: id as number,
+      target,
+      finish: (size = m.sizeBytes) => t.rpc('evidence_store_finish', { p_secret: SECRET, p_id: id, p_size: size }),
+    }
   }
 
-  it('CP-EVI-01: sube, lista y descarga una evidencia', async () => {
-    const { id, finish } = await upload(admin, 'ER-2026-0003')
+  it('CP-EVI-01: registra, guarda con huella y autoriza la descarga', async () => {
+    const { id, target, finish } = await upload(admin, 'ER-2026-0003')
+    // La ruta la arma el servidor: colegio / incidencia / id-aleatorio
+    expect(target.key).toMatch(new RegExp(`^00000000-0000-4000-b000-000000000001/ER-2026-0003/${id}-[0-9a-f]{16}$`))
+    expect(target).toMatchObject({ mimeType: 'image/png', sizeBytes: PNG.length, sha256: PNG_SHA })
+    // Mientras no se confirme, la evidencia no aparece
+    expect((await t.rpc('get_incident', { p_token: admin, p_code: 'ER-2026-0003' })).evidences).toEqual([])
+
     await finish()
     const detail = await t.rpc('get_incident', { p_token: admin, p_code: 'ER-2026-0003' })
-    expect(detail.evidences[0]).toMatchObject({ id, fileName: 'foto.png', status: 'Activa', chunkCount: 1 })
-    const chunk = await t.rpc('evidence_chunk_get', { p_token: admin, p_id: id, p_idx: 0 })
-    expect(chunk).toBe(PNG_BASE64)
+    expect(detail.evidences[0]).toMatchObject({ id, fileName: 'foto.png', status: 'Activa', sha256: PNG_SHA })
+    const download = await t.rpc('evidence_download_target', { p_token: admin, p_id: id })
+    expect(download).toMatchObject({ key: target.key, fileName: 'foto.png', sha256: PNG_SHA })
+    const { rows } = await t.db.query<{ action: string }>(
+      `select action from app.audit_logs where entity_id = 'ER-2026-0003' and action in ('Registro de evidencia', 'Consulta de evidencia')`)
+    expect(rows.map((r) => r.action).sort()).toEqual(['Consulta de evidencia', 'Registro de evidencia'])
   })
 
-  it('CP-EVI-02: rechaza archivos cuyo contenido no coincide con el tipo', async () => {
-    const fakePdf = Buffer.from('esto no es un pdf').toString('base64')
-    const { finish } = await upload(admin, 'ER-2026-0003', fakePdf, { ...meta, fileName: 'x.pdf', mimeType: 'application/pdf' })
-    await t.expectError(finish(), 'P0001', 'no coincide con su tipo')
+  it('CP-EVI-02: solo el servicio con su clave confirma o descarta una carga', async () => {
+    const { id } = await upload(admin, 'ER-2026-0003')
+    await t.expectError(t.rpc('evidence_store_finish', { p_secret: 'x'.repeat(40), p_id: id, p_size: PNG.length }), 'PT403')
+    await t.expectError(t.rpc('evidence_store_finish', { p_secret: '', p_id: id, p_size: PNG.length }), 'PT403')
+    await t.expectError(t.rpc('evidence_store_discard', { p_secret: admin, p_id: id }), 'PT403')
+    // Tamaño distinto al declarado: no se confirma
+    await t.expectError(t.rpc('evidence_store_finish', { p_secret: SECRET, p_id: id, p_size: 1 }), 'P0001', 'incompleta')
+    await t.rpc('evidence_store_discard', { p_secret: SECRET, p_id: id })
+    const { rows } = await t.db.query('select 1 from app.evidences where id = $1', [id])
+    expect(rows).toHaveLength(0)
   })
 
-  it('CP-EVI-03: rechaza tipos no permitidos y archivos de más de 10 MB', async () => {
-    await t.expectError(
-      t.rpc('evidence_begin', { p_token: admin, p_code: 'ER-2026-0003', p_meta: { ...meta, mimeType: 'application/zip' } }),
-      'P0001', 'no permitido')
-    await t.expectError(
-      t.rpc('evidence_begin', { p_token: admin, p_code: 'ER-2026-0003', p_meta: { ...meta, sizeBytes: 11 * 1024 * 1024 } }),
-      'P0001', '10 MB')
+  it('CP-EVI-03: rechaza tipos no permitidos, archivos de más de 10 MB, vacíos o sin huella', async () => {
+    const begin = (m: Record<string, unknown>) =>
+      t.rpc('evidence_begin', { p_token: admin, p_code: 'ER-2026-0003', p_meta: { ...meta, ...m } })
+    await t.expectError(begin({ mimeType: 'application/zip' }), 'P0001', 'no permitido')
+    await t.expectError(begin({ sizeBytes: 11 * 1024 * 1024 }), 'P0001', '10 MB')
+    await t.expectError(begin({ sizeBytes: 0 }), 'P0001', 'vacío')
+    await t.expectError(begin({ sha256: 'abc' }), 'P0001', 'huella')
+  })
+
+  it('CP-EVI-05: solo quien inició la carga la puede completar, y una sola vez', async () => {
+    const { id, finish } = await upload(admin, 'ER-2026-0003')
+    const orientador = await t.login('estela')
+    await t.expectError(t.rpc('evidence_upload_target', { p_token: orientador, p_id: id }), 'PT404')
+    await finish()
+    await t.expectError(t.rpc('evidence_upload_target', { p_token: admin, p_id: id }), 'PT404')
+    await t.expectError(finish(), 'PT404')
   })
 
   it('E4: no se agregan evidencias a incidencias cerradas', async () => {
@@ -167,6 +201,6 @@ describe('Evidencias', () => {
     const { id, finish } = await upload(admin, 'ER-2026-0003')
     await finish()
     const student = await t.login('bruno')
-    await t.expectError(t.rpc('evidence_chunk_get', { p_token: student, p_id: id, p_idx: 0 }), 'PT404')
+    await t.expectError(t.rpc('evidence_download_target', { p_token: student, p_id: id }), 'PT404')
   })
 })

@@ -5,8 +5,15 @@
 #                      Los runners de GitHub no tienen IPv6: la conexión directa (db.<ref>.supabase.co) no sirve.
 #   BACKUP_PASSPHRASE  Frase para cifrar los respaldos. Guárdala en tu gestor de contraseñas: sin ella no se pueden
 #                      restaurar. El repositorio es público, así que cualquiera puede descargar los archivos cifrados.
+#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
+#                      Token de R2 de SOLO LECTURA limitado al bucket eduresuelve-evidencias
+#                      (Cloudflare → R2 → Manage API tokens). Sin ellos, el respaldo de archivos se omite con un aviso.
 # Variables (no secretas: ya van dentro de la app publicada):
 #   SUPABASE_URL, SUPABASE_ANON_KEY
+#   R2_ACCOUNT_ID      ID de la cuenta de Cloudflare (endpoint https://<id>.r2.cloudflarestorage.com)
+#
+# Restaurar los archivos de evidencias: gpg -d evidencias-AAAA-MM-DD.tar.gpg | tar -x, y subir la carpeta al bucket
+#   con la misma ruta de cada archivo (la ruta y la huella SHA-256 de cada uno están en app.evidences).
 #
 # Restaurar (cliente PostgreSQL 17): descargar el artifact, sha256sum -c *.sha256,
 #   gpg -d eduresuelve-AAAA-MM-DD.dump.gpg > respaldo.dump
@@ -94,6 +101,28 @@ jobs:
           sha256sum "$nombre.dump.gpg" | tee "$nombre.sha256"
           echo "NOMBRE=$nombre" >> "$GITHUB_ENV"
 
+      - name: Copiar y cifrar los archivos de evidencias (Cloudflare R2)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$R2_ACCOUNT_ID" ]; then
+            echo "::warning::Sin credenciales de R2 (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ACCOUNT_ID): se omite el respaldo de archivos."
+            exit 0
+          fi
+          mkdir -p evidencias
+          aws s3 sync "s3://eduresuelve-evidencias" evidencias --only-show-errors \
+            --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          echo "Archivos copiados: $(find evidencias -type f | wc -l)"
+          archivo="evidencias-$(TZ=America/Lima date +%Y-%m-%d).tar.gpg"
+          tar -c evidencias | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+            --symmetric --cipher-algo AES256 --output "$archivo" 3< <(printf '%s' "$BACKUP_PASSPHRASE")
+          rm -rf evidencias
+          sha256sum "$archivo" | tee -a "$NOMBRE.sha256"
+
       - name: Guardar el respaldo (30 días)
         uses: actions/upload-artifact@v4
         with:
@@ -101,6 +130,7 @@ jobs:
           path: |
             ${{ env.NOMBRE }}.dump.gpg
             ${{ env.NOMBRE }}.sha256
+            evidencias-*.tar.gpg
           retention-days: 30
           compression-level: 0
           if-no-files-found: error

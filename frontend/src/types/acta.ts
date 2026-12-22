@@ -129,6 +129,8 @@ export interface ActaContent {
     uploadedAt: string
     mimeType?: string
     sizeBytes?: number
+    /** Solo en actas emitidas desde que las evidencias se guardan en R2. */
+    sha256?: string | null
     description?: string
     voidReason?: string | null
     voidedAt?: string | null

@@ -17,6 +17,7 @@ import { Navigate, NavLink, Outlet, useLocation } from 'react-router'
 import { useCurrentUser } from '../auth/authContext'
 import { Logo } from '../components/Logo'
 import { NotificationBell } from '../components/NotificationBell'
+import { PendingEvidenceSync } from '../components/PendingEvidenceSync'
 import { UserMenu } from '../components/UserMenu'
 import { Alert } from '../components/ui/Feedback'
 import { licenseNotice } from '../lib/institution'
@@ -183,6 +184,7 @@ function MainLayout() {
         </header>
 
         <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8 lg:px-8 print:max-w-none print:p-0" id="contenido" tabIndex={-1}>
+          {user.role !== 'Plataforma' && <PendingEvidenceSync />}
           {notice && (
             <Alert className="mb-6 print:hidden" title={notice.title} tone={notice.tone}>
               {notice.body}

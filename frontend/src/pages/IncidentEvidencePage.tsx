@@ -1,5 +1,6 @@
 import {
   Ban,
+  CloudOff,
   Download,
   ExternalLink,
   Eye,
@@ -7,12 +8,14 @@ import {
   FileText,
   FileType2,
   Paperclip,
+  RefreshCw,
   Trash2,
   Upload,
   UploadCloud,
   Zap,
 } from 'lucide-react'
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
+import { useCurrentUser } from '../auth/authContext'
 import { IncidentHeader } from '../components/incident/IncidentHeader'
 import { useToast } from '../components/toast/toastContext'
 import { Badge } from '../components/ui/Badge'
@@ -22,16 +25,19 @@ import { Field, Select, Textarea } from '../components/ui/Field'
 import { Modal } from '../components/ui/Modal'
 import { buttonClass } from '../components/ui/buttonClass'
 import { useIncident } from '../hooks/useIncident'
+import { usePendingEvidences } from '../hooks/usePendingEvidences'
 import { api, ApiError } from '../lib/api'
+import { downloadEvidence, isNetworkError, uploadEvidence, type EvidenceUpload } from '../lib/evidenceStorage'
+import { acceptAttribute, MAX_EVIDENCES, prepareFile, saveBlob, type PreparedFile } from '../lib/files'
 import {
-  acceptAttribute,
-  base64ToBytes,
-  MAX_EVIDENCES,
-  prepareFile,
-  saveBlob,
-  splitIntoChunks,
-  type PreparedFile,
-} from '../lib/files'
+  enqueuePending,
+  OfflineQueueError,
+  PENDING_EVENT,
+  processPending,
+  removePending,
+  retryPending,
+  type PendingEvidence,
+} from '../lib/offlineQueue'
 import { formatBytes, formatDateTime } from '../lib/format'
 import { can } from '../lib/permissions'
 import { cn } from '../lib/ui'
@@ -42,14 +48,6 @@ function FileIcon({ mime, className }: { mime: string | null; className: string 
   if (mime.startsWith('image/')) return <FileImage aria-hidden="true" className={className} />
   if (mime === 'application/pdf') return <FileText aria-hidden="true" className={className} />
   return <FileType2 aria-hidden="true" className={className} />
-}
-
-async function downloadEvidence(evidence: Evidence): Promise<Blob> {
-  const parts: Uint8Array<ArrayBuffer>[] = []
-  for (let idx = 0; idx < evidence.chunkCount; idx++) {
-    parts.push(base64ToBytes(await api.evidenceChunkGet(evidence.id, idx)))
-  }
-  return new Blob(parts, { type: evidence.mimeType })
 }
 
 type Preview = { url: string; blob: Blob; name: string; kind: 'image' | 'pdf' }
@@ -86,6 +84,7 @@ function EvidencePreview({ preview }: { preview: Preview }) {
 
 function UploadForm({ code, remaining, onUploaded }: { code: string; remaining: number; onUploaded: () => void }) {
   const { notify } = useToast()
+  const user = useCurrentUser()
   const inputRef = useRef<HTMLInputElement>(null)
   const [prepared, setPrepared] = useState<PreparedFile | null>(null)
   const [preparing, setPreparing] = useState(false)
@@ -137,29 +136,46 @@ function UploadForm({ code, remaining, onUploaded }: { code: string; remaining: 
     if (!description.trim()) nextErrors.description = 'Describe brevemente qué contiene el archivo.'
     setErrors(nextErrors)
     setFormError('')
-    if (Object.keys(nextErrors).length > 0 || !prepared) return
+    if (Object.keys(nextErrors).length > 0 || !prepared || !evidenceType) return
 
+    const upload: EvidenceUpload = {
+      incidentCode: code,
+      blob: prepared.blob,
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
+      originalSize: prepared.originalSize,
+      compressed: prepared.compressed,
+      evidenceType,
+      description: description.trim(),
+    }
+
+    // Sin conexión: se guarda cifrada en el dispositivo y se sube sola al volver la señal
+    async function saveOffline() {
+      try {
+        await enqueuePending(user.id, upload)
+        notify(`Sin conexión: "${upload.fileName}" se guardó en este dispositivo y se subirá sola al recuperar la señal.`)
+        reset()
+      } catch (caught) {
+        setFormError(caught instanceof OfflineQueueError ? caught.message : 'No hay conexión y no se pudo guardar la evidencia en este dispositivo.')
+        setProgress(null)
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await saveOffline()
+      return
+    }
     try {
       setProgress(0)
-      const chunks = await splitIntoChunks(prepared.blob)
-      const { id } = await api.evidenceBegin(code, {
-        fileName: prepared.fileName,
-        mimeType: prepared.mimeType,
-        sizeBytes: prepared.blob.size,
-        originalSizeBytes: prepared.originalSize,
-        compressed: prepared.compressed,
-        evidenceType,
-        description,
-      })
-      for (let idx = 0; idx < chunks.length; idx++) {
-        await api.evidenceChunk(id, idx, chunks[idx])
-        setProgress(Math.round(((idx + 1) / chunks.length) * 100))
-      }
-      await api.evidenceFinish(id)
+      await uploadEvidence(upload, setProgress)
       notify(`Evidencia "${prepared.fileName}" agregada.`)
       reset()
       onUploaded()
     } catch (caught) {
+      if (isNetworkError(caught)) {
+        await saveOffline()
+        return
+      }
       setFormError(caught instanceof ApiError ? caught.message : 'No se pudo subir el archivo. Intenta nuevamente.')
       setProgress(null)
     }
@@ -284,9 +300,79 @@ function UploadForm({ code, remaining, onUploaded }: { code: string; remaining: 
   )
 }
 
+function PendingList({ items }: { items: PendingEvidence[] }) {
+  const { notify } = useToast()
+  const user = useCurrentUser()
+  const [busy, setBusy] = useState(false)
+
+  async function retry(item: PendingEvidence) {
+    setBusy(true)
+    try {
+      await retryPending(item.id)
+      const result = await processPending(user.id)
+      if (result.offline) notify('Sigues sin conexión. Se subirá cuando vuelva la señal.', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader
+        description="Guardadas cifradas en este dispositivo. Se borran al subirse, al cerrar sesión o a las 72 horas."
+        icon={CloudOff}
+        title="Pendientes de subir"
+      />
+      <ul className="divide-y divide-line">
+        {items.map((item) => (
+          <li className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-start sm:px-6" key={item.id}>
+            <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-700 dark:bg-amber-400/10 dark:text-amber-300">
+              <FileIcon className="size-5" mime={item.mimeType} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-medium break-all text-ink">{item.fileName}</p>
+                <Badge className="bg-amber-50 text-amber-800 ring-amber-600/20 dark:bg-amber-400/10 dark:text-amber-300">
+                  {item.lastError ? 'Rechazada' : 'Esperando conexión'}
+                </Badge>
+              </div>
+              <p className="mt-1 text-sm text-ink-2">{item.description}</p>
+              <p className="mt-1 text-xs text-muted">
+                {formatBytes(item.size)} · guardada {formatDateTime(new Date(item.createdAt).toISOString())}
+              </p>
+              {item.lastError && <p className="mt-1 text-xs text-rose-700 dark:text-rose-400">{item.lastError}</p>}
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-1.5">
+              {item.lastError && (
+                <Button icon={RefreshCw} loading={busy} onClick={() => void retry(item)} size="sm" variant="secondary">
+                  Reintentar
+                </Button>
+              )}
+              <Button
+                aria-label={`Descartar ${item.fileName}`}
+                icon={Trash2}
+                onClick={() => {
+                  void removePending(item.id)
+                  notify(`"${item.fileName}" se borró de este dispositivo.`)
+                }}
+                size="sm"
+                variant="ghost"
+              >
+                Descartar
+              </Button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  )
+}
+
 function IncidentEvidencePage() {
   const { data: incident, error, loading, reload } = useIncident()
   const { notify } = useToast()
+  const user = useCurrentUser()
+  const { items: pending } = usePendingEvidences(user.id, incident?.code)
   const [busyId, setBusyId] = useState<number | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [voiding, setVoiding] = useState<Evidence | null>(null)
@@ -299,6 +385,16 @@ function IncidentEvidencePage() {
       if (preview) URL.revokeObjectURL(preview.url)
     }
   }, [preview])
+
+  // Si se sube sola una evidencia pendiente de esta incidencia, se actualiza la lista
+  const code = incident?.code
+  useEffect(() => {
+    function onPending(event: Event) {
+      if ((event as CustomEvent<{ uploaded?: string }>).detail?.uploaded === code) reload(true)
+    }
+    window.addEventListener(PENDING_EVENT, onPending)
+    return () => window.removeEventListener(PENDING_EVENT, onPending)
+  }, [code, reload])
 
   if (loading && !incident) return <LoadingState />
   if (error || !incident) return <ErrorState error={error ?? new Error('Incidencia no encontrada.')} onRetry={() => reload()} />
@@ -346,6 +442,8 @@ function IncidentEvidencePage() {
       <IncidentHeader incident={incident} section="Evidencias" />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(20rem,1fr)]">
+        <div className="space-y-5">
+        {pending.length > 0 && <PendingList items={pending} />}
         <Card>
           <CardHeader
             description={`${active.length} de ${MAX_EVIDENCES} evidencias activas`}
@@ -441,6 +539,7 @@ function IncidentEvidencePage() {
             </ul>
           )}
         </Card>
+        </div>
 
         <Card>
           <CardHeader icon={UploadCloud} title="Agregar evidencia" />

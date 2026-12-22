@@ -9,6 +9,7 @@ const vite = spawn('npx vite', {
     ...process.env,
     VITE_SUPABASE_URL: 'http://localhost:54321',
     VITE_SUPABASE_ANON_KEY: 'local-dev-key',
+    VITE_STORAGE_URL: 'http://localhost:54321',
   },
 })
 

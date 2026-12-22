@@ -716,7 +716,7 @@ begin
         'voidReason', e.void_reason, 'voidedAt', e.voided_at,
         'voidedBy', app.user_ref(e.voided_by),
         'uploadedBy', app.user_ref(e.uploaded_by), 'uploadedAt', e.uploaded_at,
-        'chunkCount', (select count(*) from app.evidence_chunks c where c.evidence_id = e.id),
+        'sha256', e.sha256,
         'canVoid', e.status = 'Activa' and (
           app.is_manager(v_user)
           or (e.uploaded_by = v_user.id and v_inc.status not in ('Cerrado', 'Descartado')))
@@ -1130,8 +1130,20 @@ end;
 $$;
 
 -- =====================================================================
--- RPC: Evidencias (subida en partes base64 de hasta 512 KB)
+-- RPC: Evidencias
 -- =====================================================================
+-- El archivo se guarda en Cloudflare R2 (bucket privado).
+--   1. evidence_begin: el navegador registra los datos del archivo y su huella SHA-256.
+--   2. El navegador envía el archivo al Worker (PUT /api/evidencias/:id). El Worker pide permiso
+--      con evidence_upload_target, revisa la firma del archivo y lo guarda en R2, que rechaza
+--      el archivo si su contenido no coincide con la huella.
+--   3. El Worker confirma con evidence_store_finish (o lo descarta con evidence_store_discard),
+--      protegidas con la clave del servicio: el navegador no puede marcar un archivo como subido.
+--   4. Para descargar, el Worker pide permiso con evidence_download_target.
+drop function if exists public.evidence_chunk(text, bigint, integer, text);
+drop function if exists public.evidence_finish(text, bigint);
+drop function if exists public.evidence_chunk_get(text, bigint, integer);
+
 create or replace function public.evidence_begin(p_token text, p_code text, p_meta jsonb) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 declare
@@ -1139,6 +1151,8 @@ declare
   v_inc app.incidents := app.get_incident_for(v_user, p_code);
   v_id bigint;
   v_mime text := app.text_field(p_meta, 'mimeType');
+  v_size bigint;
+  v_sha text := lower(app.text_field(p_meta, 'sha256'));
 begin
   perform app.require_writable(v_user);
   perform app.require_action(v_user, v_inc, 'evidence',
@@ -1153,119 +1167,125 @@ begin
   if app.text_field(p_meta, 'description') = '' then
     perform app.fail('Describe la evidencia.');
   end if;
-  if coalesce((p_meta ->> 'sizeBytes')::bigint, 0) > 10485760 then
+  begin
+    v_size := coalesce((p_meta ->> 'sizeBytes')::bigint, 0);
+  exception when others then
+    v_size := 0;
+  end;
+  if v_size > 10485760 then
     perform app.fail('El archivo supera el tamaño máximo de 10 MB.');
   end if;
+  if v_size <= 0 then
+    perform app.fail('El archivo está vacío.');
+  end if;
+  if v_sha !~ '^[0-9a-f]{64}$' then
+    perform app.fail('Falta la huella SHA-256 del archivo.');
+  end if;
 
-  insert into app.evidences (incident_code, file_name, mime_type, original_size_bytes, compressed,
-                             evidence_type, description, uploaded_by)
-  values (v_inc.code, left(app.text_field(p_meta, 'fileName'), 200), v_mime,
+  -- Limpia las cargas propias que quedaron a medias hace más de un día
+  delete from app.evidences
+  where uploaded_by = v_user.id and status = 'Pendiente' and uploaded_at < now() - interval '1 day';
+
+  insert into app.evidences (incident_code, file_name, mime_type, size_bytes, original_size_bytes, compressed,
+                             evidence_type, description, sha256, uploaded_by)
+  values (v_inc.code, left(app.text_field(p_meta, 'fileName'), 200), v_mime, v_size,
           coalesce((p_meta ->> 'originalSizeBytes')::int, 0),
           coalesce((p_meta ->> 'compressed')::boolean, false),
-          app.text_field(p_meta, 'evidenceType'), app.text_field(p_meta, 'description'), v_user.id)
+          app.text_field(p_meta, 'evidenceType'), app.text_field(p_meta, 'description'), v_sha, v_user.id)
   returning id into v_id;
+
+  -- Ruta en el bucket: la arma el servidor (nunca el navegador) y separa cada colegio
+  update app.evidences
+  set storage_key = v_inc.institution_id::text || '/' || v_inc.code || '/' || v_id::text || '-'
+                    || encode(extensions.gen_random_bytes(8), 'hex')
+  where id = v_id;
   return jsonb_build_object('id', v_id);
 end;
 $$;
 
-create or replace function public.evidence_chunk(p_token text, p_id bigint, p_idx integer, p_data text) returns void
+-- Clave del servicio de almacenamiento (Worker): compara su huella con la registrada
+create or replace function app.require_storage_service(p_secret text) returns void
+language plpgsql stable set search_path = app, extensions, pg_temp as $$
+begin
+  if p_secret is null or length(p_secret) < 32 or not exists (
+    select 1 from app.service_secrets
+    where name = 'storage' and secret_hash = encode(extensions.digest(p_secret, 'sha256'), 'hex')) then
+    perform app.forbidden('Servicio no autorizado.');
+  end if;
+end;
+$$;
+
+-- El Worker pregunta si la sesión puede subir el archivo de esa evidencia
+create or replace function public.evidence_upload_target(p_token text, p_id bigint) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 declare
   v_user app.users := app.session_user(p_token);
   v_ev app.evidences;
-  v_bytes bytea;
 begin
   perform app.require_writable(v_user);
   select * into v_ev from app.evidences where id = p_id;
   if not found or v_ev.uploaded_by <> v_user.id or v_ev.status <> 'Pendiente' then
     perform app.not_found('La carga de evidencia no existe o ya finalizó.');
   end if;
-  if length(coalesce(p_data, '')) = 0 or length(p_data) > 700000 then
-    perform app.fail('Parte de archivo inválida.');
-  end if;
-  begin
-    v_bytes := decode(p_data, 'base64');
-  exception when others then
-    perform app.fail('Parte de archivo con codificación inválida.');
-  end;
-  insert into app.evidence_chunks (evidence_id, idx, data, byte_length)
-  values (p_id, p_idx, p_data, octet_length(v_bytes))
-  on conflict (evidence_id, idx) do update set data = excluded.data, byte_length = excluded.byte_length;
+  return jsonb_build_object('id', v_ev.id, 'key', v_ev.storage_key, 'mimeType', v_ev.mime_type,
+                            'sizeBytes', v_ev.size_bytes, 'sha256', v_ev.sha256);
 end;
 $$;
 
-create or replace function public.evidence_finish(p_token text, p_id bigint) returns jsonb
+-- El Worker confirma que el archivo quedó guardado en R2 (con la huella verificada por R2)
+create or replace function public.evidence_store_finish(p_secret text, p_id bigint, p_size bigint) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 declare
-  v_user app.users := app.session_user(p_token);
   v_ev app.evidences;
-  v_size bigint;
-  v_head bytea;
-  v_ok boolean;
+  v_user app.users;
+  v_status text;
 begin
-  perform app.require_writable(v_user);
+  perform app.require_storage_service(p_secret);
   select * into v_ev from app.evidences where id = p_id for update;
-  if not found or v_ev.uploaded_by <> v_user.id or v_ev.status <> 'Pendiente' then
+  if not found or v_ev.status <> 'Pendiente' then
     perform app.not_found('La carga de evidencia no existe o ya finalizó.');
   end if;
-
-  select coalesce(sum(byte_length), 0) into v_size from app.evidence_chunks where evidence_id = p_id;
-  if v_size = 0 then
-    perform app.fail('El archivo está vacío.');
-  end if;
-  if v_size > 10485760 then
-    delete from app.evidences where id = p_id;
-    perform app.fail('El archivo supera el tamaño máximo de 10 MB.');
-  end if;
-  if (select count(*) from app.evidence_chunks where evidence_id = p_id)
-     <> (select max(idx) + 1 from app.evidence_chunks where evidence_id = p_id) then
+  if p_size is distinct from v_ev.size_bytes::bigint then
     perform app.fail('La carga del archivo está incompleta. Intenta nuevamente.');
   end if;
+  select * into v_user from app.users where id = v_ev.uploaded_by;
 
-  -- Verifica la firma real del archivo (no solo la extensión)
-  select substring(decode(data, 'base64') from 1 for 8) into v_head
-  from app.evidence_chunks where evidence_id = p_id and idx = 0;
-  v_ok := case v_ev.mime_type
-    when 'application/pdf' then substring(v_head from 1 for 4) = '\x25504446'::bytea
-    when 'image/png' then substring(v_head from 1 for 8) = '\x89504e470d0a1a0a'::bytea
-    when 'image/jpeg' then substring(v_head from 1 for 3) = '\xffd8ff'::bytea
-    else substring(v_head from 1 for 4) = '\x504b0304'::bytea
-  end;
-  if not v_ok then
-    delete from app.evidences where id = p_id;
-    perform app.fail('El contenido del archivo no coincide con su tipo. Verifica que no esté dañado.');
-  end if;
-
-  update app.evidences set status = 'Activa', size_bytes = v_size where id = p_id;
-  update app.incidents set updated_at = now() where code = v_ev.incident_code;
-  perform app.add_follow_up(v_ev.incident_code, 'Evidencia',
-    (select status from app.incidents where code = v_ev.incident_code),
-    (select status from app.incidents where code = v_ev.incident_code),
+  update app.evidences set status = 'Activa' where id = p_id;
+  update app.incidents set updated_at = now() where code = v_ev.incident_code returning status into v_status;
+  perform app.add_follow_up(v_ev.incident_code, 'Evidencia', v_status, v_status,
     'Evidencia agregada: ' || v_ev.file_name, null, null, v_user.id);
   perform app.log(v_user, 'Registro de evidencia', 'Evidencias', v_ev.incident_code,
-    format('Agregó "%s" (%s bytes%s).', v_ev.file_name, v_size,
-           case when v_ev.compressed then ', comprimida' else '' end));
-  return jsonb_build_object('id', p_id, 'sizeBytes', v_size);
+    format('Agregó "%s" (%s bytes%s). Huella SHA-256: %s…', v_ev.file_name, v_ev.size_bytes,
+           case when v_ev.compressed then ', comprimida' else '' end, left(v_ev.sha256, 16)));
+  return jsonb_build_object('id', p_id, 'sizeBytes', v_ev.size_bytes);
 end;
 $$;
 
-create or replace function public.evidence_chunk_get(p_token text, p_id bigint, p_idx integer) returns text
+-- El Worker descarta una carga rechazada (firma o huella que no coinciden)
+create or replace function public.evidence_store_discard(p_secret text, p_id bigint) returns void
+language plpgsql security definer set search_path = app, extensions, pg_temp as $$
+begin
+  perform app.require_storage_service(p_secret);
+  delete from app.evidences where id = p_id and status = 'Pendiente';
+end;
+$$;
+
+-- El Worker pregunta si la sesión puede ver el archivo (misma regla que la incidencia)
+create or replace function public.evidence_download_target(p_token text, p_id bigint) returns jsonb
 language plpgsql security definer set search_path = app, extensions, pg_temp as $$
 declare
   v_user app.users := app.session_user(p_token);
   v_ev app.evidences;
-  v_data text;
 begin
   select * into v_ev from app.evidences where id = p_id and status <> 'Pendiente';
   if not found then
     perform app.not_found('Evidencia no encontrada.');
   end if;
   perform app.get_incident_for(v_user, v_ev.incident_code);
-  select data into v_data from app.evidence_chunks where evidence_id = p_id and idx = p_idx;
-  if v_data is null then
-    perform app.not_found('Parte de archivo no encontrada.');
-  end if;
-  return v_data;
+  perform app.log(v_user, 'Consulta de evidencia', 'Evidencias', v_ev.incident_code,
+    format('Abrió "%s".', v_ev.file_name));
+  return jsonb_build_object('id', v_ev.id, 'key', v_ev.storage_key, 'mimeType', v_ev.mime_type,
+                            'fileName', v_ev.file_name, 'sizeBytes', v_ev.size_bytes, 'sha256', v_ev.sha256);
 end;
 $$;
 
@@ -1636,6 +1656,7 @@ begin
     'evidences', coalesce((
       select jsonb_agg(jsonb_build_object(
         'fileName', e.file_name, 'mimeType', e.mime_type, 'sizeBytes', e.size_bytes,
+        'sha256', e.sha256,
         'evidenceType', e.evidence_type, 'description', e.description, 'status', e.status,
         'voidReason', e.void_reason, 'voidedAt', e.voided_at,
         'uploadedBy', app.person_json(e.uploaded_by), 'uploadedAt', e.uploaded_at
@@ -3500,7 +3521,8 @@ begin
     'list_incidents', 'get_incident', 'create_incident', 'update_incident',
     'transition_incident', 'reassign_incident', 'add_observation',
     'resolve_incident', 'close_incident', 'list_assignable_users',
-    'evidence_begin', 'evidence_chunk', 'evidence_finish', 'evidence_chunk_get', 'evidence_void',
+    'evidence_begin', 'evidence_upload_target', 'evidence_store_finish', 'evidence_store_discard',
+    'evidence_download_target', 'evidence_void',
     'list_users', 'create_user', 'update_user', 'set_user_status', 'reset_user_password',
     'preview_user_import', 'import_users',
     'list_audit', 'list_notifications', 'mark_notifications_read',

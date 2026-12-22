@@ -119,7 +119,8 @@ export interface Evidence {
   voidedBy: UserRef | null
   uploadedBy: UserRef | null
   uploadedAt: string
-  chunkCount: number
+  /** Huella SHA-256 del archivo guardado (verificada por el almacenamiento al subirlo). */
+  sha256: string | null
   canVoid: boolean
 }
 

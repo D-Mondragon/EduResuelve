@@ -95,7 +95,8 @@ const perf = new PerfBuffer(
   { canSend: () => getToken() !== null },
 )
 
-function recordTiming(fn: string, startedAt: number, ok: boolean) {
+/** Registra el tiempo de una llamada (también las del servicio de evidencias, que no usan rpc). */
+export function recordTiming(fn: string, startedAt: number, ok: boolean) {
   if (!perfEnabled || fn === PERF_FN) return
   perf.add({ fn, ms: performance.now() - startedAt, ok, device: currentDevice() })
 }
@@ -234,10 +235,6 @@ export const api = {
   // Evidencias
   evidenceBegin: (code: string, meta: Record<string, unknown>) =>
     authed<{ id: number }>('evidence_begin', { p_code: code, p_meta: meta }),
-  evidenceChunk: (id: number, idx: number, data: string) =>
-    authed<null>('evidence_chunk', { p_id: id, p_idx: idx, p_data: data }),
-  evidenceFinish: (id: number) => authed<{ id: number; sizeBytes: number }>('evidence_finish', { p_id: id }),
-  evidenceChunkGet: (id: number, idx: number) => authed<string>('evidence_chunk_get', { p_id: id, p_idx: idx }),
   evidenceVoid: (id: number, reason: string) => authed<{ id: number }>('evidence_void', { p_id: id, p_reason: reason }),
 
   // Encuesta de satisfacción (RN-012)

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { useNavigate } from 'react-router'
 import { api, ApiError, flushPerformance, getToken, setToken, UNAUTHORIZED_EVENT } from '../lib/api'
 import { writeLastActivity } from '../lib/idle'
+import { purgePending } from '../lib/offlineQueue'
 import type { User } from '../types/user'
 import { AuthContext, type AuthContextValue } from './authContext'
 
@@ -63,6 +64,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async (message?: string) => {
     // Las llamadas toman el token antes de borrarlo; si falla la red, la sesión local se elimina igual.
     void flushPerformance()
+    // Al cerrar sesión a propósito se borran las evidencias guardadas sin conexión (el menú avisa antes).
+    // Si la sesión se cierra sola (inactividad), se conservan cifradas hasta volver a entrar (máx. 72 h).
+    if (!message && user) void purgePending(user.id).catch(() => undefined)
     const request = api.logout().catch(() => undefined)
     setToken(null)
     setUser(null)
@@ -70,7 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setLoggedOut(true)
     navigate('/login', { replace: true })
     await request
-  }, [navigate])
+  }, [navigate, user])
 
   const value = useMemo<AuthContextValue>(
     () => ({ user, initializing, sessionMessage, loggedOut, login, logout, updateUser: setUser }),

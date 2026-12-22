@@ -173,6 +173,64 @@ test.describe('Evidencias', () => {
     await expect(dialog.getByRole('link', { name: 'Abrir en pestaña nueva' })).toBeVisible()
     await expect(dialog.getByRole('button', { name: 'Descargar' })).toBeVisible()
   })
+
+  test('E2E-EVI-06: sin conexión guarda la evidencia en el dispositivo y la sube sola al volver la señal', async ({ page, context }) => {
+    await login(page, USERS.admin.dni)
+    await page.goto('/incidencias/ER-2026-0001/evidencias')
+    await expect(page.getByText(/de 10 evidencias activas/)).toBeVisible()
+    const before = await page.getByText(/de 10 evidencias activas/).textContent()
+
+    await context.setOffline(true)
+    await page.locator('input[type=file]').setInputFiles({ name: 'patio.png', mimeType: 'image/png', buffer: PNG })
+    await page.getByLabel('Descripción').fill('Foto tomada sin señal')
+    await page.getByRole('button', { name: 'Subir evidencia' }).click()
+    await expect(page.getByText(/Sin conexión: ".+" se guardó en este dispositivo/)).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Pendientes de subir' })).toBeVisible()
+    await expect(page.getByText('1 evidencia espera conexión para subirse')).toBeVisible()
+    await expect(page.getByText('Esperando conexión')).toBeVisible()
+
+    // Vuelve la señal: se sube sola y desaparece del dispositivo
+    await context.setOffline(false)
+    await expect(page.getByText('Se subió 1 evidencia guardada sin conexión.')).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Pendientes de subir' })).toBeHidden()
+    await expect(page.getByText('Foto tomada sin señal')).toBeVisible()
+    await expect(page.getByText(/de 10 evidencias activas/)).not.toHaveText(before ?? '')
+  })
+
+  test('E2E-EVI-07: al cerrar sesión con evidencias sin subir, avisa antes de borrarlas', async ({ page, context }) => {
+    await login(page, USERS.admin.dni)
+    await page.goto('/incidencias/ER-2026-0001/evidencias')
+    await expect(page.getByText(/de 10 evidencias activas/)).toBeVisible()
+    await context.setOffline(true)
+    await page.locator('input[type=file]').setInputFiles({ name: 'aviso.png', mimeType: 'image/png', buffer: PNG })
+    await page.getByLabel('Descripción').fill('Pendiente al salir')
+    await page.getByRole('button', { name: 'Subir evidencia' }).click()
+    await expect(page.getByRole('heading', { name: 'Pendientes de subir' })).toBeVisible()
+
+    await page.getByRole('button', { name: /Greta Demostración/ }).click()
+    await page.getByRole('button', { name: 'Cerrar sesión' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Tienes 1 evidencia sin subir' })
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('button', { name: 'Quedarme y subirlas' }).click()
+    await expect(page).toHaveURL(/evidencias$/)
+
+    await page.getByRole('button', { name: /Greta Demostración/ }).click()
+    await page.getByRole('button', { name: 'Cerrar sesión' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Cerrar sesión y borrarlas' }).click()
+    await expect(page).toHaveURL(/login/)
+    const remaining = await page.evaluate(
+      () =>
+        new Promise<number>((resolve) => {
+          const req = indexedDB.open('eduresuelve-pendientes', 1)
+          req.onsuccess = () => {
+            const count = req.result.transaction('evidencias').objectStore('evidencias').count()
+            count.onsuccess = () => resolve(count.result)
+          }
+        }),
+    )
+    expect(remaining).toBe(0)
+    await context.setOffline(false)
+  })
 })
 
 test.describe('Auditoría', () => {

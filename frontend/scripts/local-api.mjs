@@ -2,10 +2,12 @@
 // Permite desarrollar y probar sin conexión a Supabase.
 //   npm run api:local          → inicia en http://localhost:54321
 //   npm run api:local -- --reset → borra la base local y vuelve a sembrar
-import { rmSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { handleEvidenceRequest, RpcError } from '../worker/storage.ts'
 import { callRpc, createDatabase, readSql } from './pglite-db.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -15,6 +17,7 @@ const inMemory = process.argv.includes('--memory')
 
 if (process.argv.includes('--reset') && !inMemory) {
   rmSync(dataDir, { recursive: true, force: true })
+  rmSync(resolve(here, '../.local-db-evidencias'), { recursive: true, force: true })
   console.log('Base local eliminada; se volverá a crear con los datos demo.')
 }
 
@@ -39,6 +42,36 @@ if (platform.rows.length === 0) {
 }
 console.log(`Cuenta de plataforma local: DNI ${LOCAL_PLATFORM_DNI} · contraseña EduResuelve2026`)
 
+// Servicio de evidencias local: el mismo código del Worker con un bucket en memoria
+// (--memory) o en .local-db-evidencias/. Igual que R2, rechaza un archivo cuya huella no coincide.
+const bucketDir = inMemory ? null : resolve(here, '../.local-db-evidencias')
+const memoryBucket = new Map()
+const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const bucket = {
+  async put(key, value, options) {
+    const bytes = Buffer.from(value)
+    if (sha256Hex(bytes) !== options.sha256) throw new Error('La huella SHA-256 no coincide')
+    if (bucketDir) {
+      const file = resolve(bucketDir, key)
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, bytes)
+    } else memoryBucket.set(key, bytes)
+  },
+  async get(key) {
+    let bytes = memoryBucket.get(key)
+    if (bucketDir && existsSync(resolve(bucketDir, key))) bytes = readFileSync(resolve(bucketDir, key))
+    if (!bytes) return null
+    return { body: new Blob([bytes]).stream(), size: bytes.length }
+  },
+}
+// Clave del servicio local (cambia en cada inicio); en producción es el secreto STORAGE_SECRET del Worker
+const storageSecret = randomBytes(32).toString('hex')
+await db.query(
+  `insert into app.service_secrets (name, secret_hash) values ('storage', $1)
+   on conflict (name) do update set secret_hash = excluded.secret_hash`,
+  [sha256Hex(storageSecret)],
+)
+
 function statusFor(code) {
   if (typeof code === 'string' && /^PT\d{3}$/.test(code)) return Number(code.slice(2))
   if (code === 'P0001' || /^2[23]/.test(code ?? '')) return 400
@@ -55,7 +88,52 @@ const corsHeaders = {
 // Serializa las llamadas: PGlite es de una sola conexión
 let queue = Promise.resolve()
 
+function serialRpc(fn, args) {
+  const run = queue.then(async () => {
+    try {
+      return await callRpc(db, fn, args)
+    } catch (error) {
+      throw new RpcError(error.message, error.code ?? 'XX000', statusFor(error.code))
+    }
+  })
+  queue = run.catch(() => undefined)
+  return run
+}
+
+async function serveEvidence(req, res) {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  const body = Buffer.concat(chunks)
+  const request = new Request(`http://localhost:${port}${req.url}`, {
+    method: req.method,
+    headers: Object.entries(req.headers).flatMap(([name, value]) =>
+      value === undefined ? [] : [[name, Array.isArray(value) ? value.join(', ') : value]]),
+    body: req.method === 'PUT' ? body : undefined,
+  })
+  const response = await handleEvidenceRequest(request, {
+    bucket,
+    rpc: serialRpc,
+    secret: storageSecret,
+    cors: { ...corsHeaders, 'Access-Control-Allow-Methods': 'GET, PUT, OPTIONS', 'Access-Control-Expose-Headers': 'X-Evidence-SHA256' },
+  })
+  if (!response) {
+    res.writeHead(404, { ...corsHeaders, 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ code: 'PGRST202', message: 'Ruta no encontrada' }))
+    return
+  }
+  res.writeHead(response.status, Object.fromEntries(response.headers))
+  res.end(Buffer.from(await response.arrayBuffer()))
+  console.log(`${response.status} ${req.method} ${req.url}`)
+}
+
 const server = createServer((req, res) => {
+  if (req.url?.startsWith('/api/evidencias/')) {
+    serveEvidence(req, res).catch((error) => {
+      res.writeHead(500, { ...corsHeaders, 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ code: 'XX000', message: error.message }))
+    })
+    return
+  }
   if (req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders)
     res.end()
