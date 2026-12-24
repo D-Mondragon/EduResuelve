@@ -85,6 +85,14 @@ Puesta en marcha (una vez): `npx wrangler r2 bucket create eduresuelve-evidencia
 `npx wrangler secret put STORAGE_SECRET` con una clave aleatoria larga, y registrar su huella:
 `insert into app.service_secrets (name, secret_hash) values ('storage', encode(extensions.digest('<clave>', 'sha256'), 'hex'))`.
 
+### App instalable (PWA)
+
+EduResuelve se puede instalar desde el navegador ("Instalar app" en Chrome/Edge; en iPhone, Safari → Compartir →
+"Agregar a pantalla de inicio"). El service worker (`frontend/src/sw/sw.ts`, compilado por el plugin
+`eduresuelve-sw` de `vite.config.ts`) guarda solo los archivos de la app, nunca datos de incidencias, para que abra
+sin internet con la última sesión iniciada. Las versiones nuevas se instalan cuando el usuario pulsa "Actualizar".
+En Chrome y Edge las evidencias pendientes se suben en segundo plano (Background Sync) aunque la app esté cerrada.
+
 **Sin conexión:** si no hay señal al subir una evidencia, se guarda cifrada (AES-GCM, clave no extraíble) en el
 almacenamiento privado del navegador y se sube sola al volver la conexión. Se borra al subirse, al cerrar sesión
 (con aviso) o a las 72 horas; máximo 10 archivos o 50 MB por dispositivo.

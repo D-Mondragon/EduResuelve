@@ -94,12 +94,16 @@ test.describe('Evidencias', () => {
   test('E2E-EVI-01: subir, ver, descargar y anular una evidencia', async ({ page }) => {
     await login(page, USERS.admin.dni)
     await page.goto('/incidencias/ER-2026-0003/evidencias')
+    // Otras pruebas (p. ej., la PWA) pueden haber agregado evidencias a esta incidencia: se compara con el conteo previo
+    const counter = page.getByText(/de 10 evidencias activas/)
+    await expect(counter).toBeVisible()
+    const before = Number((await counter.textContent())?.match(/^(\d+)/)?.[1] ?? 0)
     await page.locator('input[type=file]').setInputFiles({ name: 'foto-aula.png', mimeType: 'image/png', buffer: PNG })
     await expect(page.getByText('foto-aula')).toBeVisible()
     await page.getByLabel('Descripción').fill('Foto de la filtración')
     await page.getByRole('button', { name: 'Subir evidencia' }).click()
     await expect(page.getByText(/Evidencia ".+" agregada/)).toBeVisible()
-    await expect(page.getByText('1 de 10 evidencias activas')).toBeVisible()
+    await expect(page.getByText(`${before + 1} de 10 evidencias activas`)).toBeVisible()
 
     const download = page.waitForEvent('download')
     await page.getByRole('button', { name: /^Descargar foto-aula/ }).click()
@@ -221,7 +225,7 @@ test.describe('Evidencias', () => {
     const remaining = await page.evaluate(
       () =>
         new Promise<number>((resolve) => {
-          const req = indexedDB.open('eduresuelve-pendientes', 1)
+          const req = indexedDB.open('eduresuelve-pendientes')
           req.onsuccess = () => {
             const count = req.result.transaction('evidencias').objectStore('evidencias').count()
             count.onsuccess = () => resolve(count.result)

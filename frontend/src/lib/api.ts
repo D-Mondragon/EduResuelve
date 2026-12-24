@@ -32,23 +32,15 @@ import type {
   UserStatus,
 } from '../types/user'
 import type { ImportRow } from './userImport'
+import { ApiError, NETWORK_MESSAGE } from './apiError'
 import { currentDevice, pageLoadMs, PerfBuffer, type PerfSample } from './perf'
 
 const TOKEN_KEY = 'eduresuelve.session'
 
 export const UNAUTHORIZED_EVENT = 'eduresuelve:unauthorized'
 
-export class ApiError extends Error {
-  readonly status: number
-  readonly code: string
-
-  constructor(message: string, status: number, code: string) {
-    super(message)
-    this.name = 'ApiError'
-    this.status = status
-    this.code = code
-  }
-}
+// ApiError vive en un módulo aparte para que el service worker (sin window ni localStorage) lo use
+export { ApiError, isNetworkError } from './apiError'
 
 export function getToken(): string | null {
   try {
@@ -149,7 +141,7 @@ export async function rpc<T>(
     })
   } catch {
     recordTiming(fn, startedAt, false)
-    throw new ApiError('No se pudo conectar con el servidor. Revisa tu conexión a internet.', 0, 'NETWORK')
+    throw new ApiError(NETWORK_MESSAGE, 0, 'NETWORK')
   }
 
   const text = await response.text()

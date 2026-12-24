@@ -10,7 +10,9 @@ import {
   OfflineQueueError,
   processPending,
   purgePending,
+  rememberSyncSession,
   removePending,
+  syncSessions,
 } from './offlineQueue'
 
 const upload = (name = 'foto.jpg', bytes = [1, 2, 3, 4]): EvidenceUpload => ({
@@ -26,7 +28,7 @@ const upload = (name = 'foto.jpg', bytes = [1, 2, 3, 4]): EvidenceUpload => ({
 
 async function rawItems(): Promise<Array<{ data: ArrayBuffer }>> {
   return new Promise((resolve) => {
-    const req = indexedDB.open('eduresuelve-pendientes', 1)
+    const req = indexedDB.open('eduresuelve-pendientes')
     req.onsuccess = () => {
       const get = req.result.transaction('evidencias').objectStore('evidencias').getAll()
       get.onsuccess = () => {
@@ -100,5 +102,15 @@ describe('Evidencias sin conexión (IndexedDB cifrado)', () => {
     const [first] = await listPending('u1')
     await removePending(first.id)
     expect(await listPending('u1')).toHaveLength(OFFLINE_MAX_ITEMS - 1)
+  })
+
+  it('CP-OFF-05: guarda la sesión para la subida en segundo plano y la borra al cerrar sesión', async () => {
+    const config = { supabaseUrl: 'https://api.test', anonKey: 'clave-publica', storageBase: '' }
+    await rememberSyncSession('u1', 'token-1', config)
+    await rememberSyncSession('u1', 'token-2', config) // al volver a entrar se reemplaza
+    await rememberSyncSession('u2', '', config) // sin sesión no se guarda nada
+    expect((await syncSessions()).map((s) => [s.userId, s.token])).toEqual([['u1', 'token-2']])
+    await purgePending('u1')
+    expect(await syncSessions()).toEqual([])
   })
 })

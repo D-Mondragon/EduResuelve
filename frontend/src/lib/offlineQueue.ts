@@ -6,9 +6,10 @@
 //   - dentro del almacenamiento privado del navegador (IndexedDB), nunca en la galería ni en carpetas;
 //   - se borra apenas el servidor confirma la subida, al cerrar sesión y, como máximo, a las 72 horas;
 //   - máximo 10 archivos o 50 MB por dispositivo.
+// Sin window ni localStorage: lo usan la página y el service worker (subida en segundo plano).
 import type { EvidenceType } from '../types/incident'
-import { ApiError } from './api'
-import { isNetworkError, uploadEvidence, type EvidenceUpload } from './evidenceStorage'
+import { ApiError, isNetworkError } from './apiError'
+import type { EvidenceUpload, UploadConfig } from './evidenceUpload'
 
 export const OFFLINE_MAX_ITEMS = 10
 export const OFFLINE_MAX_BYTES = 50 * 1024 * 1024
@@ -19,6 +20,10 @@ export const PENDING_EVENT = 'eduresuelve:evidencias-pendientes'
 const DB_NAME = 'eduresuelve-pendientes'
 const KEYS = 'claves'
 const ITEMS = 'evidencias'
+/** Sesión con la que el service worker sube en segundo plano (Android/Chrome: Background Sync). */
+const SESSIONS = 'sesion'
+/** Etiqueta de la sincronización en segundo plano. */
+export const SYNC_TAG = 'evidencias-pendientes'
 
 export interface PendingEvidence {
   id: string
@@ -46,6 +51,13 @@ interface StoredKey {
   key: CryptoKey
 }
 
+export interface SyncSession {
+  userId: string
+  token: string
+  config: UploadConfig
+  savedAt: number
+}
+
 export class OfflineQueueError extends Error {}
 
 export function offlineSupported(): boolean {
@@ -69,13 +81,14 @@ function done(tx: IDBTransaction): Promise<void> {
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1)
+    const req = indexedDB.open(DB_NAME, 2)
     req.onupgradeneeded = () => {
       const db = req.result
       if (!db.objectStoreNames.contains(KEYS)) db.createObjectStore(KEYS, { keyPath: 'userId' })
       if (!db.objectStoreNames.contains(ITEMS)) {
         db.createObjectStore(ITEMS, { keyPath: 'id' }).createIndex('userId', 'userId')
       }
+      if (!db.objectStoreNames.contains(SESSIONS)) db.createObjectStore(SESSIONS, { keyPath: 'userId' })
     }
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => reject(req.error)
@@ -102,7 +115,9 @@ async function userKey(db: IDBDatabase, userId: string): Promise<CryptoKey> {
 }
 
 function notify(detail: { uploaded?: string } = {}) {
-  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(PENDING_EVENT, { detail }))
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(PENDING_EVENT, { detail }))
+  }
 }
 
 function publicItem(stored: StoredEvidence): PendingEvidence {
@@ -189,17 +204,44 @@ export async function removePending(id: string) {
   notify()
 }
 
-/** Borra las pendientes del usuario y su clave (al cerrar sesión). */
+/** Borra las pendientes del usuario, su clave y su sesión guardada (al cerrar sesión). */
 export async function purgePending(userId: string) {
   if (!offlineSupported()) return
   await withDb(async (db) => {
     const items = await allItems(db)
     await deleteItems(db, items.filter((item) => item.userId === userId).map((item) => item.id))
-    const tx = db.transaction(KEYS, 'readwrite')
+    const tx = db.transaction([KEYS, SESSIONS], 'readwrite')
     tx.objectStore(KEYS).delete(userId)
+    tx.objectStore(SESSIONS).delete(userId)
     await done(tx)
   })
   notify()
+}
+
+/**
+ * Guarda la sesión para que el service worker pueda subir las pendientes aunque la app esté cerrada.
+ * Es el mismo token que ya guarda el navegador; se borra al cerrar sesión y deja de servir si la
+ * sesión vence (el servidor responde 401 y la subida espera a que se vuelva a entrar).
+ */
+export async function rememberSyncSession(userId: string, token: string, config: UploadConfig) {
+  if (!offlineSupported() || !token) return
+  await withDb(async (db) => {
+    const tx = db.transaction(SESSIONS, 'readwrite')
+    tx.objectStore(SESSIONS).put({ userId, token, config, savedAt: Date.now() } satisfies SyncSession)
+    await done(tx)
+  })
+}
+
+export async function syncSessions(): Promise<SyncSession[]> {
+  if (!offlineSupported()) return []
+  return withDb((db) => request<SyncSession[]>(db.transaction(SESSIONS).objectStore(SESSIONS).getAll()))
+}
+
+/** Exclusión entre la página y el service worker: una sola subida de pendientes a la vez. */
+async function exclusive<T>(run: () => Promise<T>): Promise<T> {
+  const locks = (globalThis.navigator as Navigator | undefined)?.locks
+  if (locks?.request) return locks.request('eduresuelve-evidencias-pendientes', run) as Promise<T>
+  return run()
 }
 
 async function readItem(db: IDBDatabase, item: StoredEvidence): Promise<EvidenceUpload> {
@@ -239,11 +281,11 @@ export interface ProcessResult {
  */
 export function processPending(
   userId: string,
-  upload: (data: EvidenceUpload) => Promise<unknown> = uploadEvidence,
+  upload: (data: EvidenceUpload) => Promise<unknown>,
 ): Promise<ProcessResult> {
   if (!offlineSupported()) return Promise.resolve({ uploaded: 0, failed: 0, offline: false })
   if (running) return running
-  running = withDb(async (db) => {
+  running = exclusive(() => withDb(async (db) => {
     const result: ProcessResult = { uploaded: 0, failed: 0, offline: false }
     const items = (await purgeExpired(db))
       .filter((item) => item.userId === userId && item.lastError === null)
@@ -267,7 +309,7 @@ export function processPending(
       }
     }
     return result
-  }).finally(() => {
+  })).finally(() => {
     running = null
   })
   return running

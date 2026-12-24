@@ -1,10 +1,31 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router'
-import { api, ApiError, flushPerformance, getToken, setToken, UNAUTHORIZED_EVENT } from '../lib/api'
+import { api, ApiError, flushPerformance, getToken, isNetworkError, setToken, UNAUTHORIZED_EVENT } from '../lib/api'
 import { writeLastActivity } from '../lib/idle'
 import { purgePending } from '../lib/offlineQueue'
 import type { User } from '../types/user'
 import { AuthContext, type AuthContextValue } from './authContext'
+
+// Último perfil conocido (el propio usuario): permite abrir la app instalada sin conexión.
+const USER_KEY = 'eduresuelve.usuario'
+
+function readCachedUser(): User | null {
+  try {
+    const raw = localStorage.getItem(USER_KEY)
+    return raw ? (JSON.parse(raw) as User) : null
+  } catch {
+    return null
+  }
+}
+
+function writeCachedUser(user: User | null) {
+  try {
+    if (user) localStorage.setItem(USER_KEY, JSON.stringify(user))
+    else localStorage.removeItem(USER_KEY)
+  } catch {
+    // almacenamiento no disponible
+  }
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
@@ -21,8 +42,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((me) => {
         if (active) setUser(me)
       })
-      .catch(() => {
-        if (active) setToken(null)
+      .catch((error) => {
+        if (!active) return
+        // Sin conexión: se mantiene la sesión con el último perfil conocido (se confirma al volver la señal)
+        const cached = isNetworkError(error) ? readCachedUser() : null
+        if (cached) setUser(cached)
+        else if (!isNetworkError(error)) setToken(null)
       })
       .finally(() => {
         if (active) setInitializing(false)
@@ -32,9 +57,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  // Guarda el último perfil conocido y, al volver la conexión, confirma la sesión con el servidor
+  useEffect(() => {
+    if (user) writeCachedUser(user)
+  }, [user])
+
+  useEffect(() => {
+    function revalidate() {
+      if (!getToken()) return
+      api.me().then(setUser).catch(() => undefined) // un 401 cierra la sesión vía UNAUTHORIZED_EVENT
+    }
+    window.addEventListener('online', revalidate)
+    return () => window.removeEventListener('online', revalidate)
+  }, [])
+
   // Sesión expirada o cuenta desactivada desde otra pantalla
   useEffect(() => {
     function handleUnauthorized(event: Event) {
+      writeCachedUser(null)
       setUser(null)
       setSessionMessage((event as CustomEvent<string>).detail ?? 'Tu sesión expiró.')
     }
@@ -69,6 +109,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!message && user) void purgePending(user.id).catch(() => undefined)
     const request = api.logout().catch(() => undefined)
     setToken(null)
+    writeCachedUser(null)
     setUser(null)
     setSessionMessage(message ?? '')
     setLoggedOut(true)

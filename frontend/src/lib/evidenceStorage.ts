@@ -1,49 +1,36 @@
-// Subida y descarga de evidencias a través del Worker (/api/evidencias/:id), que las guarda en
-// el bucket privado de Cloudflare R2. Antes de subir, la base de datos registra la evidencia con
-// su huella SHA-256; R2 rechaza el archivo si el contenido que llega no coincide con esa huella.
-import type { EvidenceType } from '../types/incident'
-import { api, ApiError, getToken, recordTiming, setToken, UNAUTHORIZED_EVENT } from './api'
+// Subida y descarga de evidencias desde la página, a través del Worker (/api/evidencias/:id), que
+// las guarda en el bucket privado de Cloudflare R2. Antes de subir, la base de datos registra la
+// evidencia con su huella SHA-256; R2 rechaza el archivo si el contenido no coincide con esa huella.
+import { ApiError, getToken, recordTiming, setToken, UNAUTHORIZED_EVENT } from './api'
+import { NETWORK_MESSAGE } from './apiError'
+import {
+  beginEvidence,
+  errorFromResponse,
+  evidenceUrlFor,
+  sha256Hex,
+  type EvidenceUpload,
+  type UploadConfig,
+} from './evidenceUpload'
 
-export interface EvidenceUpload {
-  incidentCode: string
-  blob: Blob
-  fileName: string
-  mimeType: string
-  originalSize: number
-  compressed: boolean
-  evidenceType: EvidenceType
-  description: string
-}
+export { isNetworkError } from './apiError'
+export { sha256Hex, type EvidenceUpload } from './evidenceUpload'
 
-/** Origen del servicio de evidencias: el mismo de la app en producción; el emulador local en desarrollo. */
-function storageBase(): string {
-  const configured = import.meta.env.VITE_STORAGE_URL as string | undefined
-  return (configured ?? '').replace(/\/$/, '')
+/** Configuración pública de la API para esta instalación (también la usa el service worker). */
+export function uploadConfig(): UploadConfig {
+  return {
+    supabaseUrl: (import.meta.env.VITE_SUPABASE_URL as string | undefined) ?? '',
+    anonKey: (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) ?? '',
+    // Origen del servicio de evidencias: el mismo de la app en producción; el emulador local en desarrollo
+    storageBase: (import.meta.env.VITE_STORAGE_URL as string | undefined) ?? '',
+  }
 }
 
 export function evidenceUrl(id: number): string {
-  return `${storageBase()}/api/evidencias/${id}`
+  return evidenceUrlFor(uploadConfig().storageBase, id)
 }
-
-export async function sha256Hex(data: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', data)
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
-export function isNetworkError(error: unknown): boolean {
-  return error instanceof ApiError && error.code === 'NETWORK'
-}
-
-const NETWORK_MESSAGE = 'No se pudo conectar con el servidor. Revisa tu conexión a internet.'
 
 function apiErrorFrom(status: number, text: string, token: string): ApiError {
-  let body: { code?: string; message?: string } = {}
-  try {
-    body = text ? JSON.parse(text) : {}
-  } catch {
-    // respuesta no JSON (p. ej., una página de error del proxy)
-  }
-  const error = new ApiError(body.message ?? 'No se pudo procesar el archivo. Intenta nuevamente.', status, body.code ?? String(status))
+  const error = errorFromResponse(status, text)
   if (status === 401 && token !== '' && token === getToken()) {
     setToken(null)
     window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: error.message }))
@@ -52,8 +39,7 @@ function apiErrorFrom(status: number, text: string, token: string): ApiError {
 }
 
 /** Envía el archivo con XMLHttpRequest para poder mostrar el avance de la subida. */
-function putFile(id: number, blob: Blob, mimeType: string, onProgress?: (percent: number) => void): Promise<void> {
-  const token = getToken() ?? ''
+function putFile(id: number, blob: Blob, mimeType: string, token: string, onProgress?: (percent: number) => void): Promise<void> {
   const startedAt = performance.now()
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -78,18 +64,19 @@ function putFile(id: number, blob: Blob, mimeType: string, onProgress?: (percent
 
 /** Registra la evidencia y sube el archivo. Lanza ApiError con code 'NETWORK' si no hay conexión. */
 export async function uploadEvidence(upload: EvidenceUpload, onProgress?: (percent: number) => void) {
+  const token = getToken() ?? ''
   const sha256 = await sha256Hex(await upload.blob.arrayBuffer())
-  const { id } = await api.evidenceBegin(upload.incidentCode, {
-    fileName: upload.fileName,
-    mimeType: upload.mimeType,
-    sizeBytes: upload.blob.size,
-    originalSizeBytes: upload.originalSize,
-    compressed: upload.compressed,
-    evidenceType: upload.evidenceType,
-    description: upload.description,
-    sha256,
-  })
-  await putFile(id, upload.blob, upload.mimeType, onProgress)
+  const startedAt = performance.now()
+  let id: number
+  try {
+    id = await beginEvidence(uploadConfig(), token, upload, sha256)
+    recordTiming('evidence_begin', startedAt, true)
+  } catch (error) {
+    recordTiming('evidence_begin', startedAt, false)
+    if (error instanceof ApiError && error.status === 401) throw apiErrorFrom(401, JSON.stringify({ message: error.message, code: error.code }), token)
+    throw error
+  }
+  await putFile(id, upload.blob, upload.mimeType, token, onProgress)
   return { id, sha256 }
 }
 

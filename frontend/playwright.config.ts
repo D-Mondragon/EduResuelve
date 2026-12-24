@@ -20,6 +20,8 @@ export default defineConfig({
     locale: 'es-PE',
     timezoneId: 'America/Lima',
     trace: 'retain-on-failure',
+    // El service worker (PWA) solo se activa en pwa.spec.ts: en el resto guardaría la app entre pruebas
+    serviceWorkers: 'block',
     screenshot: 'only-on-failure',
   },
   // E2E_BROWSER=firefox|webkit|edge ejecuta toda la suite de escritorio en ese navegador (compatibilidad).

@@ -2,7 +2,9 @@ import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { useCurrentUser } from '../auth/authContext'
 import { usePendingEvidences } from '../hooks/usePendingEvidences'
+import { uploadEvidence } from '../lib/evidenceStorage'
 import { processPending } from '../lib/offlineQueue'
+import { scheduleBackgroundUpload } from '../lib/pwa'
 import { Button } from './ui/Button'
 import { Alert } from './ui/Feedback'
 import { useToast } from './toast/toastContext'
@@ -21,7 +23,7 @@ export function PendingEvidenceSync() {
     async (manual: boolean) => {
       setSyncing(true)
       try {
-        const result = await processPending(user.id)
+        const result = await processPending(user.id, (data) => uploadEvidence(data))
         if (result.uploaded > 0) {
           notify(result.uploaded === 1 ? 'Se subió 1 evidencia guardada sin conexión.' : `Se subieron ${result.uploaded} evidencias guardadas sin conexión.`)
         }
@@ -44,6 +46,13 @@ export function PendingEvidenceSync() {
       window.removeEventListener('online', onOnline)
     }
   }, [sync])
+
+  // Con pendientes, la sesión guardada para la subida en segundo plano se mantiene al día
+  // (p. ej., después de volver a iniciar sesión)
+  const hasPending = items.length > 0
+  useEffect(() => {
+    if (hasPending) void scheduleBackgroundUpload(user.id)
+  }, [hasPending, user.id])
 
   if (items.length === 0) return null
   const waiting = items.filter((item) => item.lastError === null).length

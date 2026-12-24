@@ -9,6 +9,7 @@ import {
   Settings,
   ShieldCheck,
   Users,
+  WifiOff,
   X,
   type LucideIcon,
 } from 'lucide-react'
@@ -20,6 +21,7 @@ import { NotificationBell } from '../components/NotificationBell'
 import { PendingEvidenceSync } from '../components/PendingEvidenceSync'
 import { UserMenu } from '../components/UserMenu'
 import { Alert } from '../components/ui/Feedback'
+import { useOnline } from '../hooks/useOnline'
 import { licenseNotice } from '../lib/institution'
 import { canEditSettings, canManageUsers, canViewAudit, canViewReports } from '../lib/permissions'
 import { cn } from '../lib/ui'
@@ -90,6 +92,7 @@ function MainLayout() {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [lastPath, setLastPath] = useState(location.pathname)
   const notice = licenseNotice(user.license, user.role === 'Administrador')
+  const online = useOnline()
 
   // Cierra el menú móvil al cambiar de página
   if (lastPath !== location.pathname) {
@@ -184,6 +187,18 @@ function MainLayout() {
         </header>
 
         <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8 lg:px-8 print:max-w-none print:p-0" id="contenido" tabIndex={-1}>
+          {!online && (
+            <div
+              className="mb-6 flex items-start gap-3 rounded-lg border border-slate-300 bg-slate-100 px-4 py-3 text-sm leading-6 text-slate-800 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 print:hidden"
+              role="status"
+            >
+              <WifiOff aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+              <p>
+                <span className="font-semibold">Sin conexión.</span> Las listas y los datos se actualizarán al volver la
+                señal. Puedes adjuntar evidencias: se guardan cifradas en este dispositivo y se suben solas.
+              </p>
+            </div>
+          )}
           {user.role !== 'Plataforma' && <PendingEvidenceSync />}
           {notice && (
             <Alert className="mb-6 print:hidden" title={notice.title} tone={notice.tone}>

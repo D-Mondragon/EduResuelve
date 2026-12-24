@@ -27,6 +27,7 @@ import { buttonClass } from '../components/ui/buttonClass'
 import { useIncident } from '../hooks/useIncident'
 import { usePendingEvidences } from '../hooks/usePendingEvidences'
 import { api, ApiError } from '../lib/api'
+import { requestPersistentStorage, scheduleBackgroundUpload } from '../lib/pwa'
 import { downloadEvidence, isNetworkError, uploadEvidence, type EvidenceUpload } from '../lib/evidenceStorage'
 import { acceptAttribute, MAX_EVIDENCES, prepareFile, saveBlob, type PreparedFile } from '../lib/files'
 import {
@@ -153,6 +154,8 @@ function UploadForm({ code, remaining, onUploaded }: { code: string; remaining: 
     async function saveOffline() {
       try {
         await enqueuePending(user.id, upload)
+        void requestPersistentStorage()
+        void scheduleBackgroundUpload(user.id)
         notify(`Sin conexión: "${upload.fileName}" se guardó en este dispositivo y se subirá sola al recuperar la señal.`)
         reset()
       } catch (caught) {
@@ -309,7 +312,7 @@ function PendingList({ items }: { items: PendingEvidence[] }) {
     setBusy(true)
     try {
       await retryPending(item.id)
-      const result = await processPending(user.id)
+      const result = await processPending(user.id, (data) => uploadEvidence(data))
       if (result.offline) notify('Sigues sin conexión. Se subirá cuando vuelva la señal.', 'error')
     } finally {
       setBusy(false)
@@ -369,10 +372,10 @@ function PendingList({ items }: { items: PendingEvidence[] }) {
 }
 
 function IncidentEvidencePage() {
-  const { data: incident, error, loading, reload } = useIncident()
+  const { code: routeCode, data: incident, error, loading, reload } = useIncident()
   const { notify } = useToast()
   const user = useCurrentUser()
-  const { items: pending } = usePendingEvidences(user.id, incident?.code)
+  const { items: pending } = usePendingEvidences(user.id, routeCode)
   const [busyId, setBusyId] = useState<number | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [voiding, setVoiding] = useState<Evidence | null>(null)
@@ -387,16 +390,39 @@ function IncidentEvidencePage() {
   }, [preview])
 
   // Si se sube sola una evidencia pendiente de esta incidencia, se actualiza la lista
-  const code = incident?.code
+  const code = routeCode
   useEffect(() => {
     function onPending(event: Event) {
-      if ((event as CustomEvent<{ uploaded?: string }>).detail?.uploaded === code) reload(true)
+      const detail = (event as CustomEvent<{ uploaded?: string; synced?: boolean }>).detail
+      if (detail?.uploaded === code || detail?.synced) reload(true)
     }
     window.addEventListener(PENDING_EVENT, onPending)
     return () => window.removeEventListener(PENDING_EVENT, onPending)
   }, [code, reload])
 
   if (loading && !incident) return <LoadingState />
+  // Sin conexión y sin los datos de la incidencia: igual se pueden adjuntar evidencias (se validan al subir)
+  if (!incident && isNetworkError(error) && user.role !== 'Plataforma') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <p className="text-sm font-medium text-muted">Incidencia {routeCode}</p>
+          <h1 className="mt-1 text-2xl font-bold text-ink">Evidencias</h1>
+        </div>
+        <Alert title="Sin conexión" tone="warning">
+          No se pueden mostrar los datos de la incidencia ahora. Puedes adjuntar evidencias: se guardan cifradas en este
+          dispositivo y se suben solas al volver la señal (si la incidencia ya no las admite, se te avisará).
+        </Alert>
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(20rem,1fr)]">
+          <div>{pending.length > 0 && <PendingList items={pending} />}</div>
+          <Card>
+            <CardHeader icon={UploadCloud} title="Agregar evidencia" />
+            <UploadForm code={routeCode} onUploaded={() => reload(true)} remaining={MAX_EVIDENCES - pending.length} />
+          </Card>
+        </div>
+      </div>
+    )
+  }
   if (error || !incident) return <ErrorState error={error ?? new Error('Incidencia no encontrada.')} onRetry={() => reload()} />
 
   const active = incident.evidences.filter((e) => e.status === 'Activa')
