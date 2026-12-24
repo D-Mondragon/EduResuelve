@@ -2,6 +2,7 @@ import { ChevronDown, Eye, EyeOff, IdCard, LockKeyhole, LogIn, School } from 'lu
 import { useRef, useState, type FormEvent } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router'
 import { useAuth } from '../auth/authContext'
+import { InstallAppButton } from '../components/InstallAppButton'
 import { Logo } from '../components/Logo'
 import { ThemeToggle } from '../components/ThemeToggle'
 import { Button } from '../components/ui/Button'
@@ -223,6 +224,10 @@ function LoginPage() {
               Verifica su autenticidad
             </Link>
           </p>
+
+          <div className="mt-4 flex justify-center">
+            <InstallAppButton />
+          </div>
 
           {showDemo && (
             <details className="group mt-4 rounded-xl border border-line bg-surface px-4 py-3 text-sm">

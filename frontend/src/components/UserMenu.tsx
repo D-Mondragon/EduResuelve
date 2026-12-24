@@ -1,10 +1,12 @@
-import { ChevronDown, KeyRound, LogOut } from 'lucide-react'
+import { ChevronDown, KeyRound, LogOut, Smartphone } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router'
 import { useAuth, useCurrentUser } from '../auth/authContext'
 import { useDismiss } from '../hooks/useDismiss'
+import { useInstallApp } from '../hooks/useInstallApp'
 import { usePendingEvidences } from '../hooks/usePendingEvidences'
 import { initials } from '../lib/validation'
+import { InstallGuideModal } from './InstallAppButton'
 import { ThemeToggle } from './ThemeToggle'
 import { Button } from './ui/Button'
 import { Modal } from './ui/Modal'
@@ -16,6 +18,7 @@ export function UserMenu() {
   const [confirmLogout, setConfirmLogout] = useState(false)
   const ref = useDismiss<HTMLDivElement>(open, () => setOpen(false))
   const { items: pending } = usePendingEvidences(user.id)
+  const installApp = useInstallApp()
 
   return (
     <div className="relative" ref={ref}>
@@ -57,6 +60,19 @@ export function UserMenu() {
               <KeyRound aria-hidden="true" className="size-4" />
               Cambiar contraseña
             </Link>
+            {installApp.available && (
+              <button
+                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-ink-2 hover:bg-surface-2 hover:text-ink"
+                onClick={() => {
+                  setOpen(false)
+                  void installApp.install()
+                }}
+                type="button"
+              >
+                <Smartphone aria-hidden="true" className="size-4" />
+                Instalar app
+              </button>
+            )}
             <button
               className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-400/10"
               onClick={() => {
@@ -73,6 +89,8 @@ export function UserMenu() {
           </div>
         </div>
       )}
+
+      <InstallGuideModal onClose={installApp.closeGuide} open={installApp.guideOpen} />
 
       <Modal
         description="Están guardadas solo en este dispositivo y todavía no llegan al servidor."
